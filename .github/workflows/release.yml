@@ -1,0 +1,160 @@
+# Build installera na GitHub-u + potpis preko SignPath Foundation (besplatno za open-source).
+#
+# Pokreće se na tag "v*" (npr. v1.1.0) ili ručno (Actions -> Build & release -> Run workflow).
+# Potpisivanje se uključuje samo kad su podešeni SignPath podaci u repo-u:
+#   Settings -> Secrets and variables -> Actions
+#     Secret:    SIGNPATH_API_TOKEN
+#     Variables: SIGNPATH_ORGANIZATION_ID, SIGNPATH_PROJECT_SLUG, SIGNPATH_SIGNING_POLICY_SLUG
+# Bez njih workflow pravi nepotpisan installer (potrebno za prvo izdanje pre prijave na SignPath).
+
+name: Build & release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write   # pravljenje GitHub Release-a
+  actions: read     # SignPath preuzima artefakt iz workflow-a
+
+env:
+  SIGN: ${{ vars.SIGNPATH_ORGANIZATION_ID != '' }}
+  PYTHONIOENCODING: utf-8
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Python okruženje (tačne verzije)
+        run: |
+          python -m venv backend\.venv
+          backend\.venv\Scripts\python -m pip install --upgrade pip
+          backend\.venv\Scripts\python -m pip install -r backend\requirements-lock.txt
+
+      - name: Inno Setup
+        run: choco install innosetup -y --no-progress
+
+      - name: Verzija
+        id: ver
+        shell: pwsh
+        run: |
+          $v = (Get-Content plugin/manifest.json -Raw | ConvertFrom-Json).version
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -ne "v$v") {
+            throw "Tag $env:GITHUB_REF_NAME ne odgovara verziji v$v iz plugin/manifest.json"
+          }
+          "version=$v" >> $env:GITHUB_OUTPUT
+
+      - name: Build Transkrajber.exe (PyInstaller)
+        run: backend\.venv\Scripts\python build.py exe --no-sign
+
+      # --- potpis Transkrajber.exe -----------------------------------------------------------
+      - name: Upload nepotpisan Transkrajber.exe
+        if: env.SIGN == 'true'
+        id: up-app
+        uses: actions/upload-artifact@v4
+        with:
+          name: app-unsigned
+          path: build/dist/Transkrajber/Transkrajber.exe
+          if-no-files-found: error
+
+      - name: SignPath - potpiši Transkrajber.exe
+        if: env.SIGN == 'true'
+        uses: signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG }}
+          artifact-configuration-slug: app
+          github-artifact-id: ${{ steps.up-app.outputs.artifact-id }}
+          wait-for-completion: true
+          wait-for-completion-timeout-in-seconds: 3600   # izdanje ručno odobravaš u SignPath-u
+          output-artifact-directory: build/signed-app
+          parameters: |
+            version: ${{ toJSON(steps.ver.outputs.version) }}
+
+      - name: Vrati potpisan exe u paket
+        if: env.SIGN == 'true'
+        shell: pwsh
+        run: |
+          Copy-Item build/signed-app/Transkrajber.exe build/dist/Transkrajber/Transkrajber.exe -Force
+          $s = Get-AuthenticodeSignature build/dist/Transkrajber/Transkrajber.exe
+          if ($s.Status -ne 'Valid') { throw "Transkrajber.exe potpis: $($s.Status)" }
+
+      # --- installer ---------------------------------------------------------------------------
+      - name: Build installer (Inno Setup)
+        run: backend\.venv\Scripts\python build.py installer --no-sign
+
+      - name: Upload nepotpisan installer
+        if: env.SIGN == 'true'
+        id: up-setup
+        uses: actions/upload-artifact@v4
+        with:
+          name: setup-unsigned
+          path: dist/PremijerskiTranskrajber_Setup_${{ steps.ver.outputs.version }}.exe
+          if-no-files-found: error
+
+      - name: SignPath - potpiši installer
+        if: env.SIGN == 'true'
+        uses: signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG }}
+          artifact-configuration-slug: installer
+          github-artifact-id: ${{ steps.up-setup.outputs.artifact-id }}
+          wait-for-completion: true
+          wait-for-completion-timeout-in-seconds: 3600
+          output-artifact-directory: build/signed-setup
+          parameters: |
+            version: ${{ toJSON(steps.ver.outputs.version) }}
+
+      - name: Vrati potpisan installer
+        if: env.SIGN == 'true'
+        shell: pwsh
+        run: |
+          $n = "PremijerskiTranskrajber_Setup_${{ steps.ver.outputs.version }}.exe"
+          Copy-Item "build/signed-setup/$n" "dist/$n" -Force
+          $s = Get-AuthenticodeSignature "dist/$n"
+          if ($s.Status -ne 'Valid') { throw "Installer potpis: $($s.Status)" }
+
+      # --- izdanje -----------------------------------------------------------------------------
+      - name: SHA-256
+        shell: pwsh
+        run: |
+          Get-ChildItem dist/*.exe, dist/*.ccx | ForEach-Object {
+            "$((Get-FileHash $_ -Algorithm SHA256).Hash.ToLower())  $($_.Name)"
+          } | Set-Content dist/SHA256SUMS.txt
+
+      - name: Artefakt (uvek)
+        uses: actions/upload-artifact@v4
+        with:
+          name: PremijerskiTranskrajber-${{ steps.ver.outputs.version }}
+          path: |
+            dist/*.exe
+            dist/*.ccx
+            dist/SHA256SUMS.txt
+
+      - name: GitHub Release
+        if: github.ref_type == 'tag'
+        uses: softprops/action-gh-release@v2
+        with:
+          name: Premijerski Transkrajber ${{ steps.ver.outputs.version }}
+          files: |
+            dist/PremijerskiTranskrajber_Setup_${{ steps.ver.outputs.version }}.exe
+            dist/PremijerskiTranskrajber.ccx
+            dist/SHA256SUMS.txt
+          body: |
+            **Preuzmi:** `PremijerskiTranskrajber_Setup_${{ steps.ver.outputs.version }}.exe` (instalacija bez admin prava).
+
+            ${{ env.SIGN == 'true' && 'Potpisano: Free code signing provided by [SignPath.io](https://about.signpath.io), certificate by [SignPath Foundation](https://signpath.org).' || 'Ovo izdanje NIJE potpisano.' }}
+
+            Code signing policy i privatnost: vidi [README](https://github.com/${{ github.repository }}#code-signing-policy).

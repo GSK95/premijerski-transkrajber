@@ -1,0 +1,16 @@
+# build
+build/
+dist/
+*.log
+
+# potpisivanje - nikad u git
+signing.json
+*.pfx
+*.p12
+
+# backend
+backend/.venv/
+backend/models/
+backend/logs/
+backend/config.json
+__pycache__/

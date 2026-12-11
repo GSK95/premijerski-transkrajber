@@ -1,0 +1,22 @@
+{
+  "_uputstvo": "Kopiraj u signing.json i ostavi samo jedan od primera ispod. signing.json se ne commit-uje. Lozinke NIKAD ne upisuj ovde.",
+
+  "mode": "store",
+  "thumbprint": "PASTE_THUMBPRINT_HERE",
+  "timestamp_url": "http://time.certum.pl",
+  "description": "Premijerski Transkrajber",
+
+  "_primer_pfx": {
+    "mode": "pfx",
+    "pfx": "C:/Sertifikati/codesign.pfx",
+    "pfx_password_env": "SIGN_PFX_PASSWORD",
+    "timestamp_url": "http://timestamp.digicert.com"
+  },
+
+  "_primer_azure": {
+    "mode": "azure",
+    "azure_dlib": "C:/Tools/Microsoft.ArtifactSigning.Client/bin/x64/Azure.CodeSigning.Dlib.dll",
+    "azure_metadata": "C:/Tools/artifact-signing-metadata.json",
+    "timestamp_url": "http://timestamp.acs.microsoft.com"
+  }
+}

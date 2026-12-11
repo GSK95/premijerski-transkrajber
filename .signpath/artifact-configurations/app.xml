@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SignPath artifact configuration "app": potpisuje Transkrajber.exe (GitHub artefakt = zip sa jednim fajlom).
+     Kopiraj sadržaj u SignPath -> Project -> Artifact configurations -> slug "app". -->
+<artifact-configuration xmlns="http://signpath.io/artifact-configuration/v1">
+  <parameters>
+    <parameter name="version" required="true" />
+  </parameters>
+  <zip-file>
+    <pe-file path="Transkrajber.exe" product-name="Premijerski Transkrajber" product-version="${version}">
+      <authenticode-sign />
+    </pe-file>
+  </zip-file>
+</artifact-configuration>

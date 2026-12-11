@@ -1,0 +1,80 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <header>
+    <div class="title">Transkrajber <span class="tag">SR</span></div>
+    <div id="server" class="pill off" title="Status lokalnog GPU servera">server…</div>
+  </header>
+
+  <section class="card">
+    <div class="row">
+      <label>Izvor</label>
+      <select id="mode">
+        <option value="auto">Auto (klip → In/Out)</option>
+        <option value="selection">Selektovani klipovi</option>
+        <option value="inout">In/Out sekvence</option>
+      </select>
+    </div>
+    <div id="sourceInfo" class="info">Čekam Premiere…</div>
+    <div class="row wrap">
+      <label class="chk"><input type="checkbox" id="autoClick" /> Auto-transkribuj na klik</label>
+    </div>
+  </section>
+
+  <details class="card" id="tracksBox" open>
+    <summary>Dijalog trake (za In/Out)</summary>
+    <div id="tracks" class="tracks"></div>
+    <div class="hint">Trake sa imenom Dialog/DX/VO/Govor/Mic se same čekiraju.</div>
+  </details>
+
+  <details class="card">
+    <summary>Podešavanja</summary>
+    <div class="row"><label>Model</label>
+      <select id="model">
+        <option value="large-v3">large-v3 (najtačniji)</option>
+        <option value="large-v3-turbo">large-v3-turbo (najbrži)</option>
+        <option value="custom">Custom (HF / putanja)…</option>
+      </select>
+    </div>
+    <div class="row" id="customRow" style="display:none"><label>Model ID</label><input id="customModel" type="text" placeholder="npr. org/whisper-large-v3-sr-ct2" /></div>
+    <div class="row"><label>Pismo</label>
+      <select id="script"><option value="latin">Latinica</option><option value="cyrillic">Ćirilica</option><option value="auto">Kako model vrati</option></select>
+    </div>
+    <div class="row"><label>Max karaktera</label><input id="maxChars" type="number" value="42" min="12" max="80" /></div>
+    <div class="row"><label>Max trajanje (s)</label><input id="maxDur" type="number" value="6" step="0.5" min="1" max="15" /></div>
+    <div class="row"><label>Min trajanje (s)</label><input id="minDur" type="number" value="0.7" step="0.1" min="0.2" max="3" /></div>
+    <div class="row wrap">
+      <label class="chk"><input type="checkbox" id="vad" checked /> Samo govor (VAD)</label>
+      <label class="chk"><input type="checkbox" id="isolate" /> Izdvoji glas (Demucs)</label>
+      <label class="chk"><input type="checkbox" id="upper" /> VELIKA SLOVA</label>
+      <label class="chk"><input type="checkbox" id="stripDot" checked /> Bez tačke na kraju</label>
+      <label class="chk"><input type="checkbox" id="autoImport" checked /> Auto-uvoz SRT u projekat</label>
+    </div>
+    <div class="row"><label>Rečnik / imena</label><input id="prompt" type="text" placeholder="Imena, termini (pomaže tačnosti)" /></div>
+  </details>
+
+  <button id="go" class="primary">▶ Transkribuj</button>
+  <div class="progress"><div id="bar"></div></div>
+  <div id="status" class="status"></div>
+
+  <section class="card grow" id="resultBox" style="display:none">
+    <div class="row between">
+      <strong id="resultTitle">Titlovi</strong>
+      <span class="small" id="resultMeta"></span>
+    </div>
+    <div id="captions" class="captions"></div>
+    <div class="row wrap btns">
+      <button id="resegment">↻ Preseci ponovo</button>
+      <button id="importBtn">⇩ Uvezi SRT</button>
+      <button id="copyBtn">⧉ Kopiraj tekst</button>
+      <button id="folderBtn">📁 Folder</button>
+    </div>
+  </section>
+
+  <script src="main.js"></script>
+</body>
+</html>

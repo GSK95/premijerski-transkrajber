@@ -1,0 +1,4 @@
+# Samo za razvoj (python tray.py / start_server.bat): CUDA iz pip paketa.
+# U installeru se NE nalaze - tray ih skida pri prvom pokretanju (cuda_fetch.py).
+nvidia-cublas-cu12
+nvidia-cudnn-cu12==9.*
