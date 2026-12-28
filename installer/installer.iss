@@ -4,7 +4,6 @@
 #endif
 #define AppName "Premijerski Transkrajber"
 #define AppExe "Transkrajber.exe"
-#define Upia "{commoncf64}\Adobe\Adobe Desktop Common\RemoteComponents\UPI\UnifiedPluginInstallerAgent\UnifiedPluginInstallerAgent.exe"
 #define UninstKey "Software\Microsoft\Windows\CurrentVersion\Uninstall\PremijerskiTranskrajber"
 
 [Setup]
@@ -17,7 +16,12 @@ AppPublisher={#AppName}
 DefaultDirName={localappdata}\Programs\{#AppName}
 DefaultGroupName={#AppName}
 DisableProgramGroupPage=yes
-DisableDirPage=auto
+DisableDirPage=yes
+DisableWelcomePage=yes
+DisableReadyPage=yes
+; 1. korak: jezik, 2. korak: autostart, 3. instalacija
+ShowLanguageDialog=yes
+UsePreviousTasks=yes
 PrivilegesRequired=lowest
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
@@ -34,7 +38,7 @@ VersionInfoCompany={#AppName}
 VersionInfoDescription={#AppName} - installer
 VersionInfoCopyright=MIT License
 WizardStyle=modern
-Compression=lzma2/fast
+Compression=lzma2/max
 SolidCompression=yes
 LZMAUseSeparateProcess=yes
 LZMANumBlockThreads=8
@@ -46,26 +50,37 @@ SignTool=signtool
 
 [Languages]
 Name: "en"; MessagesFile: "compiler:Default.isl"
+Name: "sr"; MessagesFile: "compiler:Default.isl,SerbianLatin.isl"
 
 [CustomMessages]
-en.TaskAutostart=Pokreni Transkrajber automatski sa Windowsom (preporučeno)
-en.TaskDesktop=Ikonica na desktopu
-en.TaskPlugin=Instaliraj Premiere Pro plugin
-en.RunApp=Pokreni Transkrajber sada (prvi put skida CUDA ~1.3 GB i model ~3 GB)
-en.InstallingPlugin=Instaliram Premiere Pro plugin...
+en.TaskAutostart=Start with Windows (recommended)
+en.TaskDesktop=Desktop icon
+en.RunApp=Open Transkrajber and choose models
+en.CapFolder=captions folder
+en.Uninst=uninstall
+sr.TaskAutostart=Pokreni sa Windowsom (preporučeno)
+sr.TaskDesktop=Ikonica na desktopu
+sr.RunApp=Otvori Transkrajber i izaberi modele
+sr.CapFolder=titlovi (folder)
+sr.Uninst=deinstaliraj
 
 [Tasks]
 Name: "autostart"; Description: "{cm:TaskAutostart}"
-Name: "plugin"; Description: "{cm:TaskPlugin}"; Check: UpiaExists
 Name: "desktopicon"; Description: "{cm:TaskDesktop}"; Flags: unchecked
+
+[InstallDelete]
+; stari fajlovi prethodne verzije ne smeju da ostanu pomešani sa novima
+Type: filesandordirs; Name: "{app}\_internal"
+; prečice iz 1.1 (imena sada zavise od jezika)
+Type: files; Name: "{userprograms}\{#AppName}*.lnk"
 
 [Files]
 Source: "..\build\dist\Transkrajber\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
 Name: "{userprograms}\{#AppName}"; Filename: "{app}\{#AppExe}"
-Name: "{userprograms}\{#AppName} - titlovi (folder)"; Filename: "{userdocs}\Premijerski Transkrajber"
-Name: "{userprograms}\{#AppName} - deinstaliraj"; Filename: "{app}\{#AppExe}"; Parameters: "--uninstall"
+Name: "{userprograms}\{#AppName} - {cm:CapFolder}"; Filename: "{userdocs}\Premijerski Transkrajber"
+Name: "{userprograms}\{#AppName} - {cm:Uninst}"; Filename: "{app}\{#AppExe}"; Parameters: "--uninstall"
 Name: "{userdesktop}\{#AppName}"; Filename: "{app}\{#AppExe}"; Tasks: desktopicon
 
 [Registry]
@@ -79,22 +94,17 @@ Root: HKCU; Subkey: "{#UninstKey}"; ValueType: string; ValueName: "UninstallStri
 Root: HKCU; Subkey: "{#UninstKey}"; ValueType: string; ValueName: "QuietUninstallString"; ValueData: """{app}\{#AppExe}"" --uninstall --silent"
 Root: HKCU; Subkey: "{#UninstKey}"; ValueType: dword; ValueName: "NoModify"; ValueData: 1
 Root: HKCU; Subkey: "{#UninstKey}"; ValueType: dword; ValueName: "NoRepair"; ValueData: 1
-Root: HKCU; Subkey: "{#UninstKey}"; ValueType: dword; ValueName: "EstimatedSize"; ValueData: 6000000
-Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "PremijerskiTranskrajber"; ValueData: """{app}\{#AppExe}"""; Tasks: autostart
+Root: HKCU; Subkey: "{#UninstKey}"; ValueType: dword; ValueName: "EstimatedSize"; ValueData: 450000
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "PremijerskiTranskrajber"; ValueData: """{app}\{#AppExe}"" --tray"; Tasks: autostart
 
 [Dirs]
 Name: "{userdocs}\Premijerski Transkrajber"
 
 [Run]
-Filename: "{#Upia}"; Parameters: "/install ""{app}\_internal\plugin\PremijerskiTranskrajber.ccx"""; StatusMsg: "{cm:InstallingPlugin}"; Flags: runhidden waituntilterminated; Tasks: plugin
-Filename: "{app}\{#AppExe}"; Description: "{cm:RunApp}"; Flags: nowait postinstall
+; Premiere panel instalira sam program pri pokretanju (Adobe UPIA), pa se i kasnije sam obnavlja
+Filename: "{app}\{#AppExe}"; Parameters: "--lang={language}"; Description: "{cm:RunApp}"; Flags: nowait postinstall
 
 [Code]
-function UpiaExists: Boolean;
-begin
-  Result := FileExists(ExpandConstant('{#Upia}'));
-end;
-
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   Code: Integer;
@@ -112,7 +122,5 @@ begin
     RegDeleteKeyIncludingSubkeys(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{6F3C2A51-9B7E-4C1D-8E2A-5D7B3F9A1C42}_is1');
     DeleteFile(ExpandConstant('{app}\unins000.exe'));
     DeleteFile(ExpandConstant('{app}\unins000.dat'));
-    { CUDA više nije u paketu (skida se pri prvom pokretanju) - obriši staru kopiju }
-    DelTree(ExpandConstant('{app}\_internal\cuda'), True, True, True);
   end;
 end;

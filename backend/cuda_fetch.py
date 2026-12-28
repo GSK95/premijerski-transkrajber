@@ -1,6 +1,6 @@
 """
 NVIDIA CUDA biblioteke (cuBLAS, cuDNN, NVRTC) se ne nalaze u installeru (nisu open-source),
-nego se pri prvom pokretanju skidaju sa PyPI-ja - isti zvanični NVIDIA wheel paketi koje
+nego se iz prozora programa skidaju sa PyPI-ja - isti zvanični NVIDIA wheel paketi koje
 instalira `pip install nvidia-cublas-cu12 nvidia-cudnn-cu12`. Iz wheel-a se vade samo DLL-ovi.
 """
 from __future__ import annotations
@@ -43,7 +43,14 @@ def _wheel_info(name: str, version: str) -> tuple[str, str, int]:
     raise RuntimeError(f"{name} {version}: nema Windows paketa na PyPI")
 
 
-def ensure(cuda_dir: Path, progress: Callable[[int, int], None] | None = None) -> None:
+TOTAL = 1_330_000_000        # približno, za prikaz pre preuzimanja
+
+
+class Cancelled(Exception):
+    pass
+
+
+def ensure(cuda_dir: Path, progress: Callable[[int, int], None] | None = None, cancel=None) -> None:
     """Skida i raspakuje DLL-ove u cuda_dir. progress(skinuto_bajtova, ukupno_bajtova)."""
     if is_ready(cuda_dir):
         return
@@ -51,6 +58,8 @@ def ensure(cuda_dir: Path, progress: Callable[[int, int], None] | None = None) -
     tmp = cuda_dir / ".download"
     shutil.rmtree(tmp, ignore_errors=True)
     tmp.mkdir()
+    if shutil.disk_usage(tmp).free < 4_000_000_000:
+        raise RuntimeError("Nema dovoljno mesta na disku / not enough disk space (4 GB)")
     try:
         infos = [(n, *_wheel_info(n, v)) for n, v in PACKAGES.items()]
         total = sum(i[3] for i in infos)
@@ -60,6 +69,8 @@ def ensure(cuda_dir: Path, progress: Callable[[int, int], None] | None = None) -
             h = hashlib.sha256()
             with urllib.request.urlopen(urllib.request.Request(url, headers=UA), timeout=60) as r, open(whl, "wb") as f:
                 while True:
+                    if cancel is not None and cancel.is_set():
+                        raise Cancelled()
                     chunk = r.read(1 << 20)
                     if not chunk:
                         break

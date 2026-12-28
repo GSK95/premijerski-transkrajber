@@ -15,18 +15,7 @@ python -m pip install --upgrade pip
 python -m pip install -r requirements-build.txt -r requirements-gpu-dev.txt || goto :err
 
 echo.
-set /p DEMUCS="Instalirati Demucs za izdvajanje glasa od muzike/efekata? (~2.5GB, d/n): "
-if /i "%DEMUCS%"=="d" (
-  python -m pip install torch torchaudio --index-url https://download.pytorch.org/whl/cu124
-  python -m pip install demucs
-)
-
-echo.
-echo Preuzimam model large-v3 (oko 3GB, samo prvi put)...
-python -c "import server; server.get_model(); print(server._model_status)"
-
-echo.
-echo === Gotovo. Pokreni start_server.bat ===
+echo === Gotovo. Pokreni start.bat (modeli se biraju u prozoru) ===
 pause
 exit /b 0
 

@@ -14,3 +14,4 @@ backend/models/
 backend/logs/
 backend/config.json
 __pycache__/
+SIGNPATH_PRIJAVA.md

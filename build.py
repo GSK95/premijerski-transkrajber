@@ -105,14 +105,15 @@ def pyinstaller(ico: Path, ccx: Path) -> Path:
         "--collect-binaries", "onnxruntime",
         "--hidden-import", "pystray._win32",
         "--hidden-import", "server", "--hidden-import", "captions", "--hidden-import", "icon",
-        "--hidden-import", "cuda_fetch",
-        "--exclude-module", "nvidia", "--exclude-module", "torch", "--exclude-module", "tkinter",
+        "--hidden-import", "cuda_fetch", "--hidden-import", "engine", "--hidden-import", "models",
+        "--hidden-import", "window", "--hidden-import", "autostart", "--hidden-import", "i18n",
+        "--exclude-module", "nvidia", "--exclude-module", "torch", "--exclude-module", "hf_xet", "--exclude-module", "PIL._avif",
         "--exclude-module", "matplotlib", "--exclude-module", "demucs", "--exclude-module", "imageio_ffmpeg",
         "--add-binary", f"{stage / 'ffmpeg' / 'ffmpeg.exe'}{sep}ffmpeg",
         "--add-data", f"{ccx}{sep}plugin",
         "--add-data", f"{PLUGIN / 'manifest.json'}{sep}plugin",
     ]
-    # NVIDIA CUDA (nije open-source) NE ide u paket - tray je skida pri prvom pokretanju (cuda_fetch.py)
+    # NVIDIA CUDA (nije open-source) NE ide u paket - korisnik je preuzima iz prozora programa (cuda_fetch.py)
     args.append(str(BACKEND / "tray.py"))
     subprocess.run(args, check=True, cwd=BACKEND)
     out = BUILD / "dist" / "Transkrajber"

@@ -1,12 +1,8 @@
 """
-Premijerski Transkrajber - lokalni GPU backend.
+Premijerski Transkrajber - lokalni server za Premiere panel (http://127.0.0.1:18765).
 
-Pokreće HTTP server na http://127.0.0.1:18765 koji:
-  1. prima listu audio segmenata (fajl + source in/out + pozicija na timeline-u),
-  2. ffmpeg-om ih izvlači i miksuje u jedan WAV poravnat sa sekvencom,
-  3. (opciono) izdvaja samo glas (Demucs) i/ili koristi VAD da nađe samo dijaloge,
-  4. transkribuje faster-whisper modelom na CUDA GPU-u (srpski),
-  5. pravi single-line titlove (SRT) sa sekvencijalnim vremenima.
+Prima listu delova klipova sa timeline-a, izvlači zvuk, transkribuje ga na grafičkoj kartici
+(engine.py) i vraća titlove (captions.py) poravnate sa sekvencom. Ništa se ne šalje na internet.
 """
 from __future__ import annotations
 
@@ -20,7 +16,7 @@ import threading
 import subprocess
 import traceback
 from pathlib import Path
-from typing import List, Optional
+from typing import List
 
 # ---------------------------------------------------------------------------
 # Putanje: radi i iz izvornog koda i kao zapakovan exe (PyInstaller)
@@ -104,53 +100,81 @@ else:
         except Exception:  # noqa: BLE001
             pass
 
-from fastapi import FastAPI, HTTPException  # noqa: E402
-from fastapi.middleware.cors import CORSMiddleware  # noqa: E402
+from fastapi import FastAPI, HTTPException, Request  # noqa: E402
+from fastapi.responses import JSONResponse  # noqa: E402
 from pydantic import BaseModel, Field  # noqa: E402
-import uvicorn  # noqa: E402
 
-from captions import build_single_line_captions, to_srt, transliterate  # noqa: E402
+import i18n  # noqa: E402
+from captions import PRESETS, build_captions, to_srt, transliterate  # noqa: E402
+from engine import Engine, JobCancelled, build_mix  # noqa: E402
+from i18n import T  # noqa: E402
 
-ROOT = APP_DIR
 CONFIG_PATH = DATA_DIR / "config.json"
 DEFAULT_CONFIG = {
-    "host": "127.0.0.1",
     "port": 18765,
-    "model": "large-v3",          # najtačniji za srpski; "large-v3-turbo" je ~3x brži
-    "compute_type": "float16",
-    "device": "cuda",
+    "ui_lang": "",                # "sr" | "en"; prazno = po jeziku Windowsa
+    "sr_offered": False,          # prozor se zbog novog srpskog modela sam otvara samo jednom
+    "setup_done": False,          # prvo pokretanje: korisnik bira modele u prozoru
+    "model": "auto",              # "auto" = najbolji preuzeti model za prepoznat jezik
+    "device": "auto",             # "auto" | "cpu"
+    "quality": "max",             # "max" | "fast"
+    "unload_min": 15,             # oslobodi VRAM posle mirovanja; 0 = nikad
+    "words": "",                  # imena i termini koji uvek pomažu
     "output_dir": str(Path.home() / "Documents" / "Premijerski Transkrajber"),
-    "preload": True,
 }
+HOST = "127.0.0.1"                # namerno nije podesivo: server ne sme na mrežu
+
+
+def app_version() -> str:
+    for p in (RES_DIR / "plugin" / "manifest.json", APP_DIR.parent / "plugin" / "manifest.json"):
+        if p.exists():
+            return json.loads(p.read_text(encoding="utf-8")).get("version", "")
+    return ""
+
+
+VERSION = app_version()
 
 
 def load_config() -> dict:
     cfg = dict(DEFAULT_CONFIG)
     if CONFIG_PATH.exists():
         try:
-            cfg.update(json.loads(CONFIG_PATH.read_text(encoding="utf-8")))
+            saved = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+            if saved.get("device") not in ("auto", "cpu"):
+                saved.pop("device", None)               # 1.1 je čuvao "cuda"
+            if "setup_done" not in saved:
+                saved.pop("model", None)                # 1.1: izbor modela sada je automatski
+            cfg.update({k: v for k, v in saved.items() if k in cfg and isinstance(v, type(cfg[k]))})
         except Exception as e:  # noqa: BLE001
-            print(f"[config] Greška u config.json: {e}")
+            print(f"[config] {e}")
+    if cfg["ui_lang"] not in ("sr", "en"):
+        cfg["ui_lang"] = i18n.system_lang()
     return cfg
 
 
+_cfg_lock = threading.Lock()
+
+
 def save_config(**updates) -> None:
-    CFG.update(updates)
-    saved = {}
-    if CONFIG_PATH.exists():
-        try:
-            saved = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
-        except Exception:  # noqa: BLE001
-            saved = {}
-    saved.update(updates)
-    CONFIG_PATH.write_text(json.dumps(saved, indent=2, ensure_ascii=False), encoding="utf-8")
+    with _cfg_lock:
+        CFG.update(updates)
+        tmp = CONFIG_PATH.with_suffix(".tmp")
+        tmp.write_text(json.dumps(CFG, indent=2, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, CONFIG_PATH)
+    i18n.set_lang(CFG["ui_lang"])
 
 
 CFG = load_config()
-OUT_DIR = Path(CFG["output_dir"])
-OUT_DIR.mkdir(parents=True, exist_ok=True)
-TMP_DIR = OUT_DIR / "_tmp"
-TMP_DIR.mkdir(parents=True, exist_ok=True)
+i18n.set_lang(CFG["ui_lang"])
+
+
+def out_dir() -> Path:
+    p = Path(CFG["output_dir"])
+    try:
+        p.mkdir(parents=True, exist_ok=True)
+    except OSError as e:
+        raise RuntimeError(T("err_output", path=p)) from e
+    return p
 
 
 # ---------------------------------------------------------------------------
@@ -160,97 +184,52 @@ def find_ffmpeg() -> str:
     bundled = RES_DIR / "ffmpeg" / "ffmpeg.exe"
     if bundled.exists():
         return str(bundled)
-    exe = shutil.which("ffmpeg")
-    if exe:
-        return exe
     try:
         import imageio_ffmpeg  # type: ignore
         return imageio_ffmpeg.get_ffmpeg_exe()
     except Exception:  # noqa: BLE001
-        pass
-    raise RuntimeError("ffmpeg nije pronađen.")
+        exe = shutil.which("ffmpeg")
+        if exe:
+            return exe
+    raise RuntimeError("ffmpeg nije pronađen / ffmpeg not found")
 
 
 FFMPEG = find_ffmpeg()
-SAMPLE_RATE = 16000
+NO_WINDOW = 0x08000000 if os.name == "nt" else 0
+ENGINE = Engine(MODELS_DIR)
+
+_gpu_cache: tuple = (0.0, {})
 
 
-def run_ffmpeg(args: List[str]) -> None:
-    cmd = [FFMPEG, "-hide_banner", "-loglevel", "error", "-y", *args]
-    flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
-    p = subprocess.run(cmd, capture_output=True, text=True, creationflags=flags)
-    if p.returncode != 0:
-        raise RuntimeError(f"ffmpeg greška: {p.stderr.strip()[:800]}")
-
-
-# ---------------------------------------------------------------------------
-# Model (drži se u memoriji GPU-a između poziva)
-# ---------------------------------------------------------------------------
-_model_lock = threading.Lock()
-_model = None
-_batched = None
-_model_name = None
-_model_status = "nije učitan"
-
-
-def get_model(name: Optional[str] = None):
-    global _model, _batched, _model_name, _model_status
-    name = name or CFG["model"]
-    with _model_lock:
-        if _model is not None and _model_name == name:
-            return _model, _batched
-        from faster_whisper import WhisperModel, BatchedInferencePipeline  # type: ignore
-        from faster_whisper.utils import download_model  # type: ignore
-        t0 = time.time()
-        try:
-            if Path(name).is_dir():
-                path = name
-            else:
-                try:
-                    path = download_model(name, local_files_only=True, cache_dir=str(MODELS_DIR))
-                except Exception:  # noqa: BLE001 - nije skinut, idi online
-                    _model_status = f"preuzimam {name} (samo prvi put)..."
-                    path = download_model(name, cache_dir=str(MODELS_DIR))
-        except Exception as e:  # noqa: BLE001
-            _model_status = f"greška pri preuzimanju {name}: {e}"
-            print(f"[model] {_model_status}")
-            raise
-        _model_status = f"učitavam {name} na GPU..."
-        device = CFG["device"]
-        compute = CFG["compute_type"]
-        try:
-            m = WhisperModel(path, device=device, compute_type=compute)
-        except Exception as e:  # noqa: BLE001
-            print(f"[model] CUDA nije uspela ({e}); prelazim na CPU int8.")
-            device, compute = "cpu", "int8"
-            m = WhisperModel(path, device=device, compute_type=compute)
-        _model = m
-        _batched = BatchedInferencePipeline(model=m)
-        _model_name = name
-        _model_status = f"{name} spreman ({device}/{compute}, {time.time() - t0:.1f}s)"
-        print(f"[model] {_model_status}")
-        return _model, _batched
-
-
-def gpu_info() -> dict:
-    info = {"cuda": False, "devices": 0}
+def gpu_info(fresh: bool = False) -> dict:
+    """{"name": ..., "vram": GB} ili {} kad nema NVIDIA kartice. Kešira se - panel pita svake 3 s."""
+    global _gpu_cache
+    if not fresh and time.time() - _gpu_cache[0] < 300:
+        return _gpu_cache[1]
+    info: dict = {}
     try:
         import ctranslate2  # type: ignore
-        n = ctranslate2.get_cuda_device_count()
-        info.update(cuda=n > 0, devices=n)
-    except Exception:  # noqa: BLE001
-        pass
-    try:
-        flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
-        out = subprocess.run(
-            ["nvidia-smi", "--query-gpu=name,memory.used,memory.total", "--format=csv,noheader"],
-            capture_output=True, text=True, timeout=3, creationflags=flags,
-        ).stdout.strip()
-        if out:
-            info["name"] = out.splitlines()[0]
-    except Exception:  # noqa: BLE001
-        pass
+        if ctranslate2.get_cuda_device_count() > 0:
+            info = {"name": "NVIDIA", "vram": 0.0}
+            out = subprocess.run(["nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader,nounits"],
+                                 capture_output=True, text=True, timeout=6, creationflags=NO_WINDOW,
+                                 stdin=subprocess.DEVNULL).stdout.strip()
+            if out:
+                name, mem = out.splitlines()[0].rsplit(",", 1)
+                info = {"name": name.strip(), "vram": round(float(mem) / 1024, 1)}
+    except Exception as e:  # noqa: BLE001
+        print(f"[gpu] {e}")
+    _gpu_cache = (time.time(), info)
     return info
+
+
+def cuda_ready() -> bool:
+    import cuda_fetch
+    return nvidia_pip_present() or cuda_fetch.is_ready(CUDA_DIR)
+
+
+def device() -> str:
+    return "cuda" if CFG["device"] == "auto" and gpu_info() and cuda_ready() else "cpu"
 
 
 # ---------------------------------------------------------------------------
@@ -267,269 +246,37 @@ class Segment(BaseModel):
 
 
 class Options(BaseModel):
-    model: Optional[str] = None
-    language: str = "sr"
-    script: str = "latin"           # "latin" | "cyrillic" | "auto"
-    max_chars: int = 42             # max karaktera u jednoj liniji
-    max_duration: float = 6.0
-    min_duration: float = 0.7
-    min_gap: float = 0.08           # minimalni razmak između titlova
-    vad: bool = True                # samo delovi gde se priča
-    isolate_voice: bool = False     # Demucs izdvajanje glasa (sporije)
-    beam_size: int = 5
-    batch_size: int = 16
-    initial_prompt: str = ""
-    uppercase: bool = False
-    strip_end_period: bool = True
+    model: str = ""                 # prazno = kako je izabrano u tray prozoru
+    language: str = Field("auto", pattern=r"^(auto|[a-z]{2,3})$")
+    script: str = "latin"           # "latin" | "cyrillic" - samo za srpski
+    # titlovi - ista polja kao "Create captions"
+    max: int = Field(PRESETS["mine"]["max"], ge=4, le=100)
+    lines: int = Field(PRESETS["mine"]["lines"], ge=1, le=2)
+    min_dur: float = Field(PRESETS["mine"]["min_dur"], ge=0, le=30)
+    gap: int = Field(PRESETS["mine"]["gap"], ge=0, le=60)               # frejmovi
+    pause: float = Field(PRESETS["mine"]["pause"], ge=0.05, le=3)
+    max_dur: float = Field(PRESETS["mine"]["max_dur"], ge=0.5, le=30)
+    lead: int = Field(PRESETS["mine"]["lead"], ge=0, le=500)            # ms
+    hold: int = Field(PRESETS["mine"]["hold"], ge=0, le=1000)           # ms
+    upper: bool = PRESETS["mine"]["upper"]
+    strip_end: bool = PRESETS["mine"]["strip_end"]
+    fps: float = 29.97
+    vad: bool = True
+    prompt: str = ""
     name: str = "Transkript"
 
 
 class TranscribeRequest(BaseModel):
     segments: List[Segment]
-    range_start: float = 0.0        # sekvencijalno vreme početka (in point / prvi klip)
+    range_start: float = 0.0        # početak na sekvenci (in point / prvi klip)
     range_end: float = 0.0
     options: Options = Field(default_factory=Options)
 
 
-# ---------------------------------------------------------------------------
-# Poslovi (jobs)
-# ---------------------------------------------------------------------------
-JOBS: dict = {}
-_gpu_job_lock = threading.Lock()
-
-
-def _set(job_id: str, **kw) -> None:
-    JOBS[job_id].update(kw)
-
-
-def build_mix(req: TranscribeRequest, wav_out: Path) -> float:
-    """Izvlači i miksuje sve segmente u jedan mono 16 kHz WAV, poravnat sa range_start."""
-    segs = [s for s in req.segments if s.duration > 0.01]
-    if not segs:
-        raise RuntimeError("Nema audio segmenata za transkripciju.")
-    rs = req.range_start
-    total = max(req.range_end - rs, max(s.seq_start + s.duration for s in segs) - rs)
-
-    args: List[str] = []
-    filters: List[str] = []
-    for i, s in enumerate(segs):
-        src_len = s.duration * abs(s.speed or 1.0)
-        args += ["-ss", f"{max(s.src_in, 0):.4f}", "-t", f"{src_len:.4f}", "-i", s.path]
-        chain = f"[{i}:a:0]aresample={SAMPLE_RATE},aformat=channel_layouts=mono"
-        sp = abs(s.speed or 1.0)
-        if abs(sp - 1.0) > 0.001:
-            # atempo podržava 0.5-100, lančamo za manje vrednosti
-            while sp < 0.5:
-                chain += ",atempo=0.5"
-                sp /= 0.5
-            chain += f",atempo={sp:.5f}"
-        delay_ms = max(0, int(round((s.seq_start - rs) * 1000)))
-        chain += f",adelay={delay_ms}:all=1[a{i}]"
-        filters.append(chain)
-
-    n = len(segs)
-    mix_inputs = "".join(f"[a{i}]" for i in range(n))
-    if n == 1:
-        filters.append(f"[a0]apad,atrim=0:{total:.4f}[out]")
-    else:
-        filters.append(f"{mix_inputs}amix=inputs={n}:normalize=0:dropout_transition=0,"
-                       f"alimiter=limit=0.95,apad,atrim=0:{total:.4f}[out]")
-    args += ["-filter_complex", ";".join(filters), "-map", "[out]",
-             "-ac", "1", "-ar", str(SAMPLE_RATE), "-c:a", "pcm_s16le", str(wav_out)]
-    run_ffmpeg(args)
-    return total
-
-
-def load_wav(path: Path):
-    """Čita 16 kHz mono PCM WAV u float32 numpy (bez PyAV-a)."""
-    import wave
-    import numpy as np
-    with wave.open(str(path), "rb") as w:
-        data = w.readframes(w.getnframes())
-    return np.frombuffer(data, dtype=np.int16).astype(np.float32) / 32768.0
-
-
-def isolate_voice(wav_in: Path, job_id: str) -> Path:
-    """Demucs (htdemucs) izdvaja vokal; ako nije instaliran, vraća original."""
-    if FROZEN:
-        _set(job_id, warning="Demucs nije deo instalirane verzije - preskačem izdvajanje glasa.")
-        return wav_in
-    try:
-        import demucs.separate  # type: ignore  # noqa: F401
-    except ImportError:
-        _set(job_id, warning="Demucs nije instaliran - preskačem izdvajanje glasa.")
-        return wav_in
-    out = TMP_DIR / f"demucs_{job_id}"
-    cmd = [sys.executable, "-m", "demucs", "--two-stems", "vocals", "-n", "htdemucs",
-           "-o", str(out), str(wav_in)]
-    flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
-    p = subprocess.run(cmd, capture_output=True, text=True, creationflags=flags)
-    vocals = next(out.rglob("vocals.wav"), None)
-    if p.returncode != 0 or vocals is None:
-        _set(job_id, warning="Demucs nije uspeo - koristim originalni zvuk.")
-        return wav_in
-    clean = TMP_DIR / f"{job_id}_vocals16k.wav"
-    run_ffmpeg(["-i", str(vocals), "-ac", "1", "-ar", str(SAMPLE_RATE), str(clean)])
-    return clean
-
-
-def run_job(job_id: str, req: TranscribeRequest) -> None:
-    opt = req.options
-    wav = TMP_DIR / f"{job_id}.wav"
-    try:
-        _set(job_id, status="extracting", progress=0.02, message="Izvlačim audio...")
-        total = build_mix(req, wav)
-
-        audio_path = wav
-        if opt.isolate_voice:
-            _set(job_id, status="isolating", progress=0.06, message="Izdvajam glas (Demucs)...")
-            audio_path = isolate_voice(wav, job_id)
-
-        _set(job_id, status="waiting_gpu", progress=0.08, message="Čekam GPU...")
-        with _gpu_job_lock:
-            _set(job_id, status="loading_model", progress=0.1, message="Učitavam model...")
-            model, batched = get_model(opt.model)
-            _set(job_id, status="transcribing", progress=0.12, message="Transkribujem na GPU...")
-            t0 = time.time()
-            audio_np = load_wav(audio_path)
-            kw = dict(
-                language=opt.language or None,
-                word_timestamps=True,
-                beam_size=opt.beam_size,
-                vad_filter=opt.vad,
-                condition_on_previous_text=False,
-                initial_prompt=opt.initial_prompt or None,
-            )
-            if opt.vad:
-                kw["vad_parameters"] = dict(min_silence_duration_ms=400, speech_pad_ms=200)
-            try:
-                segments_iter, info = batched.transcribe(audio_np, batch_size=opt.batch_size, **kw)
-            except Exception:  # noqa: BLE001 - fallback na sekvencijalni mod
-                kw.pop("condition_on_previous_text", None)
-                segments_iter, info = model.transcribe(audio_np, **kw)
-
-            words, raw_segments = [], []
-            dur = max(info.duration or total, 0.001)
-            for seg in segments_iter:
-                raw_segments.append({"start": seg.start, "end": seg.end, "text": seg.text.strip()})
-                for w in (seg.words or []):
-                    words.append({"start": w.start, "end": w.end, "word": w.word,
-                                  "p": round(w.probability, 3)})
-                _set(job_id, progress=min(0.12 + 0.83 * (seg.end / dur), 0.95),
-                     message=f"Transkribujem... {seg.end:6.1f}s / {dur:.1f}s")
-            elapsed = time.time() - t0
-
-        # skripta (latinica/ćirilica)
-        if opt.script in ("latin", "cyrillic"):
-            for w in words:
-                w["word"] = transliterate(w["word"], opt.script)
-            for s in raw_segments:
-                s["text"] = transliterate(s["text"], opt.script)
-
-        # pomeri na vreme sekvence
-        off = req.range_start
-        for w in words:
-            w["start"] += off
-            w["end"] += off
-        for s in raw_segments:
-            s["start"] += off
-            s["end"] += off
-
-        caps = build_single_line_captions(
-            words, max_chars=opt.max_chars, max_duration=opt.max_duration,
-            min_duration=opt.min_duration, min_gap=opt.min_gap,
-            uppercase=opt.uppercase, strip_end_period=opt.strip_end_period,
-        )
-        srt = to_srt(caps)
-        stamp = time.strftime("%Y%m%d_%H%M%S")
-        safe = "".join(c if c.isalnum() or c in "-_ " else "_" for c in opt.name).strip() or "Transkript"
-        srt_path = OUT_DIR / f"{safe}_{stamp}.srt"
-        srt_path.write_text(srt, encoding="utf-8-sig")
-        txt_path = OUT_DIR / f"{safe}_{stamp}.txt"
-        txt_path.write_text("\n".join(s["text"] for s in raw_segments), encoding="utf-8")
-
-        _set(job_id, status="done", progress=1.0,
-             message=f"Gotovo: {len(caps)} titlova za {elapsed:.1f}s "
-                     f"({total / max(elapsed, 0.01):.1f}x realtime)",
-             result={
-                 "captions": caps, "segments": raw_segments, "words": words, "srt": srt,
-                 "srt_path": str(srt_path), "txt_path": str(txt_path),
-                 "language": info.language, "language_probability": info.language_probability,
-                 "audio_duration": total, "elapsed": elapsed, "model": _model_name,
-             })
-    except Exception as e:  # noqa: BLE001
-        traceback.print_exc()
-        _set(job_id, status="error", message=str(e), progress=1.0)
-    finally:
-        for p in (wav, TMP_DIR / f"{job_id}_vocals16k.wav"):
-            try:
-                p.unlink(missing_ok=True)
-            except OSError:
-                pass
-        shutil.rmtree(TMP_DIR / f"demucs_{job_id}", ignore_errors=True)
-
-
-# ---------------------------------------------------------------------------
-# HTTP
-# ---------------------------------------------------------------------------
-app = FastAPI(title="Premijerski Transkrajber")
-app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
-
-
-def is_busy() -> bool:
-    return any(j.get("status") not in ("done", "error") for j in JOBS.values())
-
-
-def model_is_downloaded(name: Optional[str] = None) -> bool:
-    name = name or CFG["model"]
-    if Path(name).is_dir():
-        return True
-    try:
-        from faster_whisper.utils import download_model  # type: ignore
-        download_model(name, local_files_only=True, cache_dir=str(MODELS_DIR))
-        return True
-    except Exception:  # noqa: BLE001
-        return False
-
-
-@app.get("/health")
-def health():
-    return {"ok": True, "model": _model_name, "model_status": _model_status,
-            "default_model": CFG["model"], "gpu": gpu_info(), "output_dir": str(OUT_DIR),
-            "ffmpeg": FFMPEG}
-
-
-@app.post("/transcribe")
-def transcribe(req: TranscribeRequest):
-    for s in req.segments:
-        if not Path(s.path).exists():
-            raise HTTPException(400, f"Fajl ne postoji: {s.path}")
-    job_id = uuid.uuid4().hex[:12]
-    JOBS[job_id] = {"id": job_id, "status": "queued", "progress": 0.0, "message": "U redu čekanja..."}
-    threading.Thread(target=run_job, args=(job_id, req), daemon=True).start()
-    return {"job_id": job_id}
-
-
-@app.get("/jobs/{job_id}")
-def job(job_id: str):
-    if job_id not in JOBS:
-        raise HTTPException(404, "Nepoznat posao")
-    return JOBS[job_id]
-
-
 class RebuildRequest(BaseModel):
     words: list
+    range_end: float = 0.0
     options: Options = Field(default_factory=Options)
-
-
-@app.post("/recaption")
-def recaption(req: RebuildRequest):
-    """Ponovo pravi titlove iz postojećih reči sa drugim podešavanjima (bez ponovne transkripcije)."""
-    o = req.options
-    caps = build_single_line_captions(req.words, max_chars=o.max_chars, max_duration=o.max_duration,
-                                      min_duration=o.min_duration, min_gap=o.min_gap,
-                                      uppercase=o.uppercase, strip_end_period=o.strip_end_period)
-    return {"captions": caps, "srt": to_srt(caps)}
 
 
 class SaveSrtRequest(BaseModel):
@@ -537,23 +284,187 @@ class SaveSrtRequest(BaseModel):
     name: str = "Transkript"
 
 
-@app.post("/save_srt")
-def save_srt(req: SaveSrtRequest):
-    stamp = time.strftime("%Y%m%d_%H%M%S")
-    safe = "".join(c if c.isalnum() or c in "-_ " else "_" for c in req.name).strip() or "Transkript"
-    p = OUT_DIR / f"{safe}_{stamp}_edit.srt"
-    p.write_text(req.srt, encoding="utf-8-sig")
-    return {"srt_path": str(p)}
+class UiLang(BaseModel):
+    lang: str = Field(pattern="^(sr|en)$")
 
 
-@app.post("/preload")
-def preload(model: Optional[str] = None):
-    threading.Thread(target=get_model, args=(model,), daemon=True).start()
+# ---------------------------------------------------------------------------
+# Poslovi
+# ---------------------------------------------------------------------------
+JOBS: dict = {}
+ENDED = ("done", "error", "cancelled")
+
+
+def is_busy() -> bool:
+    return any(j["status"] not in ENDED for j in list(JOBS.values()))
+
+
+def active_message() -> str:
+    return next((j["message"] for j in list(JOBS.values()) if j["status"] not in ENDED), "")
+
+
+def _safe_name(name: str) -> str:
+    s = "".join(c if c.isalnum() or c in "-_ ." else "_" for c in name).strip(" .")[:80]
+    return s or "Transkript"
+
+
+def _write(name: str, ext: str, text: str, enc: str) -> Path:
+    base = out_dir() / f"{_safe_name(name)}_{time.strftime('%Y%m%d_%H%M%S')}"
+    p, n = Path(f"{base}{ext}"), 2
+    while p.exists():
+        p, n = Path(f"{base}_{n}{ext}"), n + 1
+    p.write_text(text, encoding=enc)
+    return p
+
+
+def make_captions(words: list, o: Options, range_end: float) -> list:
+    """Reči ostaju u izvornom pismu; pismo i preseci se menjaju bez nove transkripcije."""
+    out = [{**w, "word": transliterate(w["word"], o.script)} if w.get("lang", "sr") == "sr" else w for w in words]
+    return build_captions(out, o.model_dump(), o.fps, range_end or None)
+
+
+def run_job(job_id: str, req: TranscribeRequest) -> None:
+    opt, j = req.options, JOBS[job_id]
+
+    def check() -> None:
+        if j["cancel"]:
+            raise JobCancelled()
+
+    def report(p: float, msg: str) -> None:
+        j.update(status="working", progress=round(p, 3), message=msg)
+
+    t0 = time.time()
+    try:
+        out_dir()                                       # bolje greška sad nego posle 10 minuta
+        mix, total = build_mix(FFMPEG, req.segments, req.range_start, req.range_end, check,
+                               lambda p: report(0.1 * p, T("job_extract", pct=int(p * 100))))
+        check()
+        if not ENGINE.lock.acquire(blocking=False):
+            report(0.1, T("job_wait"))
+            while not ENGINE.lock.acquire(timeout=0.5):
+                check()
+        try:
+            prompt = ", ".join(x for x in (CFG["words"].strip(), opt.prompt.strip()) if x)
+            r = ENGINE.transcribe(mix, wanted=opt.model or CFG["model"], language=opt.language, device=device(),
+                                  quality=CFG["quality"], vad=opt.vad, prompt=prompt, check=check,
+                                  report=lambda p, m: report(0.1 + 0.88 * p, m))
+        finally:
+            ENGINE.lock.release()
+        words = [{**w, "start": round(w["start"] + req.range_start, 3), "end": round(w["end"] + req.range_start, 3)}
+                 for w in r["words"]]
+        caps = make_captions(words, opt, req.range_end)
+        result = {"captions": caps, "words": words, "language": r["language"], "languages": r["languages"],
+                  "confidence": round(r["confidence"], 3), "model": r["model"], "device": ENGINE.device,
+                  "audio_duration": total, "elapsed": round(time.time() - t0, 1), "range_end": req.range_end,
+                  "warning": ENGINE.error, "srt_path": "", "name": opt.name}
+        if caps:
+            text = "\n".join(transliterate(s["text"], opt.script) if s["lang"] == "sr" else s["text"]
+                             for s in r["segments"])
+            result["srt_path"] = str(_write(opt.name, ".srt", to_srt(caps), "utf-8-sig"))
+            _write(opt.name, ".txt", text, "utf-8")
+        j.update(status="done", progress=1.0, result=result,
+                 message=T("job_done", n=len(caps), s=f"{time.time() - t0:.0f}") if caps else T("job_nospeech"))
+    except JobCancelled:
+        j.update(status="cancelled", progress=0.0, message=T("job_cancelled"))
+    except Exception as e:  # noqa: BLE001
+        traceback.print_exc()
+        j.update(status="error", progress=0.0, message=str(e) or type(e).__name__)
+    finally:
+        j["ended"] = time.time()
+
+
+# ---------------------------------------------------------------------------
+# HTTP
+# ---------------------------------------------------------------------------
+app = FastAPI(title="Premijerski Transkrajber", docs_url=None, redoc_url=None, openapi_url=None)
+on_show = None                                          # tray postavlja: otvori prozor
+
+
+@app.middleware("http")
+async def only_local(request: Request, call_next):
+    """Server čita fajlove sa diska, pa ga nijedan veb sajt ne sme pozvati (CSRF / DNS rebinding)."""
+    host = (request.headers.get("host") or "").rsplit(":", 1)[0]
+    origin = (request.headers.get("origin") or "").lower()
+    web = origin.startswith(("http://", "https://")) or request.headers.get("sec-fetch-site") in ("cross-site", "same-site")
+    # panel šalje sopstveno zaglavlje; sajt ga ne može poslati bez OPTIONS dozvole, koju ovde ne dobija
+    if host not in ("127.0.0.1", "localhost") or (web and "x-transkrajber" not in request.headers):
+        return JSONResponse({"detail": "forbidden"}, 403)
+    if request.method == "OPTIONS":
+        res = JSONResponse({})
+    else:
+        res = await call_next(request)
+    if origin:                                          # UXP panel ("null", "file://", "uxp://...")
+        res.headers.update({"Access-Control-Allow-Origin": origin, "Access-Control-Allow-Headers": "content-type, x-transkrajber",
+                            "Access-Control-Allow-Methods": "GET, POST"})
+    return res
+
+
+@app.get("/health")
+def health():
+    have = ENGINE.installed()
+    return {"ok": True, "app": "transkrajber", "version": VERSION, "ui_lang": CFG["ui_lang"], "setup_done": bool(have),
+            "model": ENGINE.name, "loading": ENGINE.loading, "models": have, "device": device(), "gpu": gpu_info(),
+            "output_dir": CFG["output_dir"], "presets": PRESETS, "busy": is_busy()}
+
+
+@app.post("/transcribe")
+def transcribe(req: TranscribeRequest):
+    for s in req.segments:
+        if not Path(s.path).is_file():
+            raise HTTPException(400, T("err_no_file", path=s.path))
+    if not ENGINE.installed():
+        raise HTTPException(409, T("err_no_model"))
+    for k in [k for k, v in list(JOBS.items()) if v.get("ended") and time.time() - v["ended"] > 900]:
+        JOBS.pop(k, None)
+    job_id = uuid.uuid4().hex[:12]
+    JOBS[job_id] = {"id": job_id, "status": "queued", "progress": 0.0, "message": T("job_queued"), "cancel": False}
+    threading.Thread(target=run_job, args=(job_id, req), daemon=True).start()
+    return {"job_id": job_id}
+
+
+@app.get("/jobs/{job_id}")
+def job(job_id: str):
+    if job_id not in JOBS:
+        raise HTTPException(404, "?")
+    return JOBS[job_id]
+
+
+@app.post("/jobs/{job_id}/cancel")
+def cancel(job_id: str):
+    if job_id in JOBS:
+        JOBS[job_id]["cancel"] = True
     return {"ok": True}
 
 
-if __name__ == "__main__":
-    if CFG.get("preload"):
-        threading.Thread(target=get_model, daemon=True).start()
-    print(f"Premijerski Transkrajber backend: http://{CFG['host']}:{CFG['port']}  (izlaz: {OUT_DIR})")
-    uvicorn.run(app, host=CFG["host"], port=int(CFG["port"]), log_level="warning")
+@app.post("/recaption")
+def recaption(req: RebuildRequest):
+    return {"captions": make_captions(req.words, req.options, req.range_end)}
+
+
+@app.post("/save_srt")
+def save_srt(req: SaveSrtRequest):
+    return {"srt_path": str(_write(req.name, ".srt", req.srt, "utf-8-sig"))}
+
+
+@app.post("/ui_lang")
+def ui_lang(req: UiLang):
+    save_config(ui_lang=req.lang)
+    return {"ok": True}
+
+
+@app.post("/show")
+def show():
+    if on_show:
+        on_show()
+    return {"ok": bool(on_show)}
+
+
+@app.exception_handler(RuntimeError)
+async def runtime_error(_: Request, e: RuntimeError):
+    return JSONResponse({"detail": str(e)}, 500)
+
+
+if __name__ == "__main__":                              # razvoj, bez tray-a
+    import uvicorn
+    print(f"Premijerski Transkrajber: http://{HOST}:{CFG['port']}  ->  {CFG['output_dir']}")
+    uvicorn.run(app, host=HOST, port=int(CFG["port"]), log_level="warning")

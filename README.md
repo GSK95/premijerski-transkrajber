@@ -1,46 +1,59 @@
 # Premijerski Transkrajber
 
-UXP panel za **Adobe Premiere Pro 25.6+ / 26.x / 27.x**. Transkribuje **srpski** govor na lokalnom NVIDIA GPU-u i pravi **single-line titlove** (SRT).
+Panel za **Adobe Premiere Pro 25.6+ / 26.x / 27.x** koji od govora na timeline-u pravi titlove. Podešen je pre svega za **srpski**, a radi i na engleskom, hrvatskom i drugim jezicima, a jezik prepoznaje sam. Sve se računa na tvom računaru.
 
-```
-Premiere (UXP panel)  ──HTTP 127.0.0.1:18765──►  Python backend
-  selekcija / In-Out                                ffmpeg: izvlači + miksuje audio poravnat sa sekvencom
-  dijalog trake                                     VAD (Silero) / opciono Demucs: samo glas
-  lista titlova, uvoz SRT                           faster-whisper large-v3 (CUDA float16, batched)
-                                                    single-line sečenje po word-timestampovima → SRT
-```
+*English: a Premiere Pro panel that turns speech on the timeline into captions, locally on your GPU. Tuned for Serbian; also handles English, Croatian and other languages with automatic detection. The interface is available in Serbian and English.*
 
-## Instalacija (za korisnike)
+## Instalacija
 
-Preuzmi **`PremijerskiTranskrajber_Setup_<verzija>.exe`** sa stranice [Releases](../../releases) i pokreni ga. Admin prava **nisu potrebna**: sve se instalira samo za trenutnog korisnika.
+1. Preuzmi **`PremijerskiTranskrajber_Setup_<verzija>.exe`** sa stranice [Releases](../../releases) i pokreni ga. Admin prava **nisu potrebna**.
+2. Otvara se prozor programa. Izaberi modele i klikni **Preuzmi i pokreni**. Ništa se ne preuzima dok to ne potvrdiš.
+3. Restartuj Premiere i otvori **Window > UXP Plugins > Transkrajber**.
 
-Installer:
-- kopira aplikaciju u `%LOCALAPPDATA%\Programs\Premijerski Transkrajber`; Python i ffmpeg su unutra, ništa ne treba instalirati posebno,
-- instalira **Premiere Pro plugin** (preko Adobe UPIA),
-- po izboru dodaje **autostart** sa Windowsom (HKCU, bez admin prava) i ikonicu na desktopu,
-- pokreće **Transkrajber** (tray aplikacija pored sata, bez cmd prozora).
+| Preuzimanje | Veličina | Čemu služi |
+|---|---|---|
+| Srpski (`large-v3-sr`) | 3.1 GB | najtačniji za srpski |
+| Engleski i ostali (`large-v3`) | 3.1 GB | najtačniji za engleski i hrvatski, potreban i za prepoznavanje jezika |
+| Brzi (`large-v3-turbo`) | 1.6 GB | oko 2x brži, za srpski osetno slabiji |
+| Mali (`small`) | 0.5 GB | za računare bez NVIDIA grafičke |
+| NVIDIA CUDA biblioteke | 1.3 GB | potrebne da bi radila grafička kartica |
 
-Pri prvom pokretanju Transkrajber skida:
-- **NVIDIA CUDA biblioteke** (cuBLAS, cuDNN, NVRTC, ~1.3 GB), ali samo ako računar ima NVIDIA grafičku. To su zvanični NVIDIA paketi sa PyPI-ja (proverava se SHA-256). Nisu u installeru jer nisu open-source.
-- **Whisper model** (~3 GB) sa Hugging Face-a.
+Ako je preuzet samo srpski model, podrazumeva se da je govor srpski.
 
-### Tray aplikacija (`Transkrajber.exe`)
-Pri svakom pokretanju sama proverava sve što joj treba, pa tek onda kreće server:
+Automatsko prepoznavanje ne razlikuje pouzdano srpski, hrvatski i bosanski, pa ih sve tretira kao srpski. Za hrvatski snimak izaberi **Hrvatski** u panelu.
 
-| Provera | Šta radi |
-|---|---|
-| ffmpeg | koristi ugrađeni |
-| GPU / CUDA | NVIDIA → prvi put skine CUDA biblioteke, pa radi float16 na GPU; bez NVIDIA radi na CPU (sporo) |
-| Port 18765 | javlja ako ga zauzima drugi program |
-| Premiere plugin | ako nedostaje ili je starija verzija, instalira ga ponovo |
-| Model | prvi put ga skida (~3 GB, procenat u tooltip-u), pa ga učitava na GPU |
+## Upotreba
 
-Boja tačke na ikonici: **siva** = pokretanje, **žuta** = skidanje/učitavanje, **zelena** = spremno, **plava** = transkribuje, **crvena** = greška (piše u meniju).
+1. **Klikni na klip** ili obeleži **In/Out**. Panel pokazuje šta će transkribovati. Za In/Out koriste se trake označene u kartici *Izvor* (trake sa imenom Dialog, VO, Govor, Mic… označe se same). Bez izbora i bez In/Out uzima se cela sekvenca.
+2. **Transkribuj**. Isto dugme prekida posao.
+3. Tekst ispravljaš direktno u listi. Klik na vreme pomera playhead.
+4. **Prevuci uvezeni SRT na početak sekvence (00:00:00:00)**. Vremena su već poravnata.
 
-Desni klik na ikonicu: status, izbor modela (large-v3 / turbo), folder sa titlovima, log, „Ponovo proveri sve", reinstalacija plugina, „Pokreni sa Windowsom", Izlaz.
+Kartica **Titlovi** ima ista polja i vrednosti kao „Create captions“: preset, Single/Double, maksimalna dužina, minimalno trajanje, razmak u frejmovima, pauza, ulazak ranije, ostajanje posle reči. Promene se odmah vide na gotovim titlovima, bez nove transkripcije. Frame rate se čita iz sekvence.
 
-Podaci: `%LOCALAPPDATA%\PremijerskiTranskrajber` (modeli, `config.json`, `logs\`). Titlovi: `Dokumenti\Premijerski Transkrajber`.
-Deinstalacija: **Settings → Apps → Premijerski Transkrajber → Uninstall** (ili Start meni → *Premijerski Transkrajber - deinstaliraj*). Gasi tray, uklanja Premiere plugin, model i CUDA biblioteke. Titlovi u Dokumentima ostaju.
+Ikonica pored sata otvara prozor sa modelima, podešavanjima i stanjem. Boja tačke: siva = pokretanje, žuta = preuzimanje ili čeka podešavanje, zelena = spremno, plava = radi, crvena = greška. Model se učitava kad zatreba i posle 15 minuta mirovanja oslobađa grafičku (menja se u podešavanjima).
+
+Podaci su u `%LOCALAPPDATA%\PremijerskiTranskrajber`, a titlovi u `Dokumenti\Premijerski Transkrajber`. Deinstalacija: **Settings > Apps > Premijerski Transkrajber**. Uklanja program, panel i modele; titlovi ostaju.
+
+## Tačnost
+
+Procenat pogrešnih reči (WER, manje je bolje) na javnim snimcima, RTX 4060 Laptop, sečenje na isečke do 20 s:
+
+| Model | Srpski intervjui | Srpski, čitano | Engleski, čitano | Hrvatski, čitano |
+|---|---|---|---|---|
+| `large-v3-sr` | **13.2** | **6.5** * | 9.3 | 18.0 |
+| `large-v3` | 21.5 | 14.0 | **3.8** | **9.9** |
+| `large-v3-turbo` | 22.2 | 13.6 | 4.3 | nije mereno |
+
+Intervjui su 18 minuta iz test dela skupa [JuzneVesti-SR](http://hdl.handle.net/11356/1679), a čitani govor je 5-15 minuta iz [FLEURS](https://huggingface.co/datasets/google/fleurs). Uzorak je mali, pa razlike od 1-2 poena ne znače mnogo. \* Srpski model je treniran i na FLEURS-u, pa mu je taj rezultat ulepšan; merodavni su intervjui. Za `large-v3-sr` na intervjuima je prag za govor 0.2, kao u programu, a za ostale 0.35.
+
+Kako radi: Silero VAD nalazi govor i seče ga na pauzama, jezik se određuje za svaki isečak i glasanjem za ceo snimak, isečci se dekoduju nezavisno, a sumnjivi (rupe, ponavljanje, nisko poverenje) još jednom pažljivije.
+
+## Ograničenja
+
+- Premiere UXP API (proverena dokumentacija do 27.0) nema funkciju za pravljenje caption trake, pa ostaje jedno ručno prevlačenje SRT-a.
+- Ugnežđene sekvence nemaju svoj fajl. Otvori ih i transkribuj u njima.
+- Nijedan model nije bez greške. Imena upiši u *Imena i termini* i pročitaj titlove pre objave.
 
 ## Build (za razvoj)
 
@@ -75,40 +88,7 @@ Ručno:
 signtool se uzima iz Windows SDK. Ako SDK nije instaliran, build ga sam skine sa NuGet-a u `build\tools` (bez admin prava).
 SmartScreen reputacija za novi sertifikat raste sa brojem preuzimanja: prvih dana upozorenje i dalje može da se pojavi, a kasnije nestaje.
 
-Dev režim bez build-a: `backend\.venv\Scripts\python.exe backend\tray.py` (ili `start_server.bat` za server sa konzolom).
-
-## Upotreba
-
-- **Klikni klip** na timeline-u ili **postavi In/Out**. Panel uživo pokazuje šta će transkribovati.
-  - *Auto*: ako je selektovan klip, uzima njega. Ako nije, uzima In/Out sa označenih dijalog traka. Ako ni In/Out nije postavljen, uzima celu sekvencu.
-  - Kad selektuješ video klip, zvuk se uzima iz njegovog media fajla. Kad je selektovan i audio (linked), koriste se samo audio klipovi na dijalog trakama.
-  - **Dijalog trake**: trake sa imenom *Dialog / DX / VO / Govor / Mic / Lav / Boom* same se čekiraju. Muzika i efekti na ostalim trakama se ignorišu. Mute-ovane i disable-ovane stavke se preskaču.
-- **▶ Transkribuj**. Kada je uključen **Auto-transkribuj na klik**, transkripcija kreće čim klikneš novi klip.
-- U listi titlova: klik na vreme pomera playhead, a tekst se ispravlja direktno u polju. Broj desno je dužina linije; crven je kad je preko limita.
-- **↻ Preseci ponovo**: promeni *Max karaktera* ili *trajanje* i titlovi se ponovo iseku bez ponovne transkripcije.
-- **⇩ Uvezi SRT**: SRT ide u projekat (u trenutno aktivni bin). **Prevuci ga na timeline na 00:00:00:00**, pošto su sva vremena već poravnata sa sekvencom. Premiere od njega pravi caption traku sa single-line titlovima. Ista vremena važe i za *Text panel → Import captions from file*.
-- SRT i TXT se čuvaju u `Dokumenti\Premijerski Transkrajber`.
-
-## Modeli
-
-| Model | Brzina (RTX 4060) | Tačnost za srpski |
-|---|---|---|
-| `large-v3` (podrazumevan) | brz | najbolja od Whisper modela |
-| `large-v3-turbo` | ~2–3x brži | malo slabiji na imenima i padežima |
-| Custom | — | bilo koji CTranslate2 Whisper model sa HuggingFace-a ili lokalna putanja (npr. srpski fine-tune konvertovan sa `ct2-transformers-converter`) |
-
-Polje **Rečnik / imena** (initial prompt) pomaže kod imena, mesta i stručnih termina.
-
-## Podešavanja servera
-`backend\config.json` (opciono) menja podrazumevane vrednosti, npr.:
-```json
-{ "port": 18765, "model": "large-v3-turbo", "output_dir": "D:/Titlovi" }
-```
-Ako menjaš port, promeni i `SERVER` na vrhu `plugin\main.js`.
-
-## Ograničenja (Premiere UXP API)
-- Adobe-ov UXP API **još nema** funkciju za pravljenje caption traka (do 26.x). Zato plugin uvozi SRT, a jedno prevlačenje na timeline ostaje ručno. Kad Adobe doda Caption API, to se može automatizovati.
-- Nested sekvence i multicam se preskaču, jer nemaju direktan media fajl. Transkribuj izvorne klipove ili ih stavi na dijalog traku.
+Razvoj bez build-a: `start.bat`, ili `start_server.bat` za server sa konzolom. Test titlova: `backend\.venv\Scripts\python.exe tests\test_captions.py`.
 
 ## Code signing policy
 
@@ -127,8 +107,8 @@ This program will not transfer any information to other networked systems unless
 
 Konkretno:
 - Transkripcija se radi **lokalno**. Audio i tekst ne napuštaju računar.
-- HTTP server sluša samo na `127.0.0.1`, pa je dostupan samo Premiere panelu na istom računaru.
-- Program se na internet povezuje samo radi preuzimanja:
+- HTTP server sluša samo na `127.0.0.1`, i odbija zahteve sa veb sajtova.
+- Program se na internet povezuje samo kad u prozoru klikneš na preuzimanje:
   - Whisper modela sa [Hugging Face](https://huggingface.co), bez telemetrije;
   - NVIDIA CUDA paketa sa [PyPI](https://pypi.org).
 
@@ -136,4 +116,4 @@ Konkretno:
 
 ## Licenca
 
-[MIT](LICENSE). Delovi drugih projekata zadržavaju svoje licence: faster-whisper i ctranslate2 (MIT), ffmpeg (LGPL/GPL), Python (PSF). NVIDIA CUDA biblioteke nisu deo ovog projekta; skidaju se sa PyPI-ja pod NVIDIA licencom.
+[MIT](LICENSE). Delovi drugih projekata zadržavaju svoje licence: faster-whisper i ctranslate2 (MIT), srpski model [Sagicc/faster-whisper-large-v3-sr](https://huggingface.co/Sagicc/faster-whisper-large-v3-sr) (MIT, dotreniran Whisper large-v3), ffmpeg (LGPL/GPL), Python (PSF). NVIDIA CUDA biblioteke nisu deo ovog projekta; skidaju se sa PyPI-ja pod NVIDIA licencom.

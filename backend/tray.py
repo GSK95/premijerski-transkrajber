@@ -1,35 +1,45 @@
 """
 Premijerski Transkrajber - tray aplikacija.
 
-Bez konzole: pri pokretanju proverava sve što treba (ffmpeg, GPU/CUDA, port, Premiere plugin,
-model), po potrebi skida model, učitava ga na GPU i drži HTTP server u pozadini.
-Ikonica u system tray-u pokazuje stanje:
-  siva = pokretanje, žuta = skidanje/učitavanje, zelena = spremno,
-  plava = transkribuje, crvena = greška.
+Drži lokalni server za Premiere panel i prozor sa podešavanjima. Ništa se ne preuzima samo od
+sebe: pri prvom pokretanju otvara se prozor u kom korisnik bira modele.
+Boja ikonice: siva = pokretanje, žuta = preuzimanje ili čeka podešavanje, zelena = spremno,
+plava = transkribuje, crvena = greška.
+
+  Transkrajber.exe              otvara prozor (ili prozor programa koji već radi)
+  Transkrajber.exe --tray       tiho pokretanje sa Windowsom
+  Transkrajber.exe --lang=en    jezik programa (šalje ga installer)
+  Transkrajber.exe --uninstall  deinstalacija [--silent]
 """
 from __future__ import annotations
 
-import os
-import sys
-import json
-import time
 import ctypes
+import json
+import os
 import socket
-import threading
 import subprocess
+import sys
+import threading
+import time
 import urllib.request
 from pathlib import Path
 
+import i18n
+from autostart import RUN_KEY, RUN_VALUE, autostart_value, set_autostart
+from i18n import T
+
 APP_NAME = "Premijerski Transkrajber"
-RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
-RUN_VALUE = "PremijerskiTranskrajber"
+UNINSTALL_KEY = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\PremijerskiTranskrajber"
 PLUGIN_NAME = "Premijerski Transkrajber"
 UPIA = Path(os.environ.get("CommonProgramFiles", r"C:\Program Files\Common Files")) / \
     "Adobe/Adobe Desktop Common/RemoteComponents/UPI/UnifiedPluginInstallerAgent/UnifiedPluginInstallerAgent.exe"
 NO_WINDOW = 0x08000000
 
-
-UNINSTALL_KEY = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\PremijerskiTranskrajber"
+try:                                                    # jezik poruka pre nego što se server učita
+    _home = Path(os.environ.get("TRANSKRAJBER_HOME") or Path(os.environ["LOCALAPPDATA"]) / "PremijerskiTranskrajber")
+    i18n.set_lang(json.loads((_home / "config.json").read_text(encoding="utf-8")).get("ui_lang") or i18n.system_lang())
+except (OSError, ValueError, KeyError):
+    i18n.set_lang(i18n.system_lang())
 
 
 def msgbox(text: str, title: str = APP_NAME, icon: int = 0x40) -> int:
@@ -44,9 +54,7 @@ def uninstall(silent: bool) -> int:
     import shutil
     import tempfile
     import winreg
-    if not silent and msgbox(f"Da li želiš da ukloniš {APP_NAME}?\n\n"
-                             "Uklanjaju se program, Premiere plugin, preuzeti model i CUDA biblioteke.\n"
-                             "Titlovi u Dokumentima ostaju.", icon=0x24) != 6:   # MB_YESNO|ICONQUESTION, IDYES
+    if not silent and msgbox(T("un_ask", app=APP_NAME), icon=0x24) != 6:   # MB_YESNO|ICONQUESTION, IDYES
         return 1
     me = os.getpid()
     subprocess.run(["taskkill", "/F", "/IM", "Transkrajber.exe", "/FI", f"PID ne {me}"],
@@ -75,10 +83,12 @@ def uninstall(silent: bool) -> int:
     app_dir = Path(sys.executable).parent if getattr(sys, "frozen", False) else None
     if app_dir and (app_dir / "Transkrajber.exe").exists():
         # exe ne može da obriše sam sebe dok radi -> cmd (Windows) briše folder kad se ugasimo
-        subprocess.Popen(f'cmd /c ping 127.0.0.1 -n 3 >nul & rmdir /s /q "{app_dir}"',
+        # (samo naše fajlove; folder nestaje jedino ako je ostao prazan - korisnik je mogao da izabere svoj)
+        subprocess.Popen(f'cmd /c ping 127.0.0.1 -n 3 >nul & rmdir /s /q "{app_dir}\\_internal" & '
+                         f'del /q "{app_dir}\\Transkrajber.exe" & rmdir "{app_dir}"',
                          cwd=tempfile.gettempdir(), creationflags=0x00000008 | 0x00000200)  # DETACHED_PROCESS | NEW_PROCESS_GROUP
     if not silent:
-        msgbox(f"{APP_NAME} je uklonjen.")
+        msgbox(T("un_done", app=APP_NAME))
     return 0
 
 
@@ -87,347 +97,307 @@ if "--uninstall" in sys.argv:
 
 
 # ---------------------------------------------------------------------------
-# Jedan primerak
+# Jedan primerak: drugo pokretanje samo otvara prozor prvog
 # ---------------------------------------------------------------------------
-_mutex = ctypes.windll.kernel32.CreateMutexW(None, False, "Local\\PremijerskiTranskrajberTray")
-if ctypes.windll.kernel32.GetLastError() == 183:  # ERROR_ALREADY_EXISTS
-    msgbox("Transkrajber već radi - pogledaj ikonicu pored sata (system tray).")
+_k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+_k32.CreateEventW.restype = _k32.CreateMutexW.restype = ctypes.c_void_p
+_show_event = ctypes.c_void_p(_k32.CreateEventW(None, False, False, "Local\\PremijerskiTranskrajberShow"))
+_mutex = ctypes.c_void_p(_k32.CreateMutexW(None, False, "Local\\PremijerskiTranskrajberTray"))
+if ctypes.get_last_error() == 183:                      # ERROR_ALREADY_EXISTS
+    if "--tray" not in sys.argv:
+        ctypes.windll.user32.AllowSetForegroundWindow(-1)
+        _k32.SetEvent(_show_event)
     sys.exit(0)
 
 try:
     import server  # podešava putanje, CUDA DLL-ove, log
 except Exception as e:  # noqa: BLE001
-    msgbox(f"Transkrajber ne može da se pokrene:\n\n{e}", icon=0x10)
+    msgbox(T("cannot_start", e=e), icon=0x10)
     sys.exit(1)
 
+_lang = next((a[7:] for a in sys.argv if a.startswith("--lang=")), "")
+if _lang in ("sr", "en"):                               # jezik izabran u installeru
+    server.save_config(ui_lang=_lang)
+
 import logging  # noqa: E402
-import uvicorn  # noqa: E402
 import pystray  # noqa: E402
+import uvicorn  # noqa: E402
+
+import cuda_fetch  # noqa: E402
+import models  # noqa: E402
 from icon import make_icon  # noqa: E402
 
 logging.basicConfig(filename=str(server.LOG_DIR / "tray.log"), level=logging.INFO,
                     format="%(asctime)s %(levelname)s %(message)s", encoding="utf-8")
 log = logging.getLogger("tray")
-for _noisy in ("httpx", "httpcore", "huggingface_hub", "urllib3"):
+for _noisy in ("httpx", "httpcore", "huggingface_hub", "urllib3", "faster_whisper", "PIL"):
     logging.getLogger(_noisy).setLevel(logging.WARNING)
 
 COLORS = {"start": (140, 140, 140), "work": (240, 190, 40), "ok": (60, 200, 100),
           "busy": (60, 140, 255), "err": (235, 70, 70)}
 
 
-class State:
-    phase = "start"
-    status = "Pokrećem…"
-    gpu = "GPU: proveravam…"
-    plugin = "Premiere plugin: proveravam…"
-    srv: uvicorn.Server | None = None
-    icon: pystray.Icon | None = None
-    checking = False
-
-
-S = State()
-
-
-def set_state(phase: str | None = None, status: str | None = None, notify: str | None = None) -> None:
-    if phase:
-        S.phase = phase
-    if status:
-        S.status = status
-        log.info(status)
-    ic = S.icon
-    if ic is not None:
-        try:
-            ic.icon = make_icon(COLORS[S.phase])
-            ic.title = f"{APP_NAME}\n{S.status}"[:127]
-            ic.update_menu()
-            if notify:
-                ic.notify(notify, APP_NAME)
-        except Exception:  # noqa: BLE001
-            pass
-
-
 # ---------------------------------------------------------------------------
-# Provere
+# Aplikacija: stanje i pozadinski poslovi. Prozor samo čita stanje (tkinter nije thread-safe).
 # ---------------------------------------------------------------------------
-def check_ffmpeg() -> None:
-    p = subprocess.run([server.FFMPEG, "-hide_banner", "-version"], capture_output=True,
-                       creationflags=NO_WINDOW, timeout=20)
-    if p.returncode != 0:
-        raise RuntimeError("ffmpeg ne radi")
+class App:
+    def __init__(self) -> None:
+        self.error = ""
+        self.starting = True
+        self.plugin = lambda: T("pl_checking")          # tekst se pravi pri prikazu, zbog promene jezika
+        self.plugin_busy = False
+        self.want_show = threading.Event()
+        self.want_quit = threading.Event()
+        self.cancel = threading.Event()
+        self.dl: dict = {"active": False, "result": ""}
+        self.srv: uvicorn.Server | None = None
+        self._last = ()
+        self.icon = pystray.Icon("PremijerskiTranskrajber", make_icon(COLORS["start"]), APP_NAME, self._menu())
+        server.on_show = self.want_show.set
 
+    # -- stanje ------------------------------------------------------------
+    @staticmethod
+    def missing_sr() -> bool:
+        """Nadogradnja sa 1.1: postoji opšti model, a novi srpski još nije preuzet."""
+        return (server.CFG["ui_lang"] == "sr" and server.CFG["model"] == "auto"
+                and "large-v3-sr" not in server.ENGINE.installed() and bool(server.gpu_info()))
 
-def check_gpu() -> bool:
-    info = server.gpu_info()
-    if info.get("cuda"):
-        S.gpu = "GPU: " + (info.get("name", "NVIDIA CUDA").split(",")[0])
-        return True
-    S.gpu = "GPU: nema CUDA - radiće na CPU (sporo)"
-    server.CFG["device"], server.CFG["compute_type"] = "cpu", "int8"
-    return False
+    def state(self) -> tuple:
+        """(boja, tekst)"""
+        if self.dl["active"]:
+            return "work", self.dl["short"]
+        if self.error:
+            return "err", T("err_prefix", e=self.error)
+        if self.starting:
+            return "start", T("st_checking")
+        if server.is_busy():
+            return "busy", T("st_busy", msg=server.active_message())
+        if not server.ENGINE.installed():
+            return "work", T("st_setup")
+        e = server.ENGINE
+        if e.name:
+            return "ok", T("st_ready_on", model=e.name, device="GPU" if e.device == "cuda" else "CPU")
+        if self.missing_sr():
+            return "ok", T("st_no_sr")
+        return "ok", T("st_idle")
 
+    def gpu_text(self) -> str:
+        if server.CFG["device"] == "cpu":
+            return T("gpu_cpu_forced")
+        g = server.gpu_info()
+        if not g:
+            return T("gpu_none")
+        name = g["name"] + (f" · {g['vram']:.0f} GB" if g.get("vram") else "")
+        return name if server.cuda_ready() else T("gpu_cuda_missing", name=name)
 
-def port_state(port: int) -> str:
-    """'free' | 'ours' | 'taken'"""
-    with socket.socket() as s:
-        s.settimeout(0.5)
-        if s.connect_ex(("127.0.0.1", port)) != 0:
-            return "free"
-    try:
-        with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=2) as r:
-            return "ours" if "model_status" in json.load(r) else "taken"
-    except Exception:  # noqa: BLE001
-        return "taken"
-
-
-def bundled_ccx() -> Path | None:
-    for p in (server.RES_DIR / "plugin" / "PremijerskiTranskrajber.ccx",
-              server.APP_DIR.parent / "dist" / "PremijerskiTranskrajber.ccx"):
-        if p.exists():
-            return p
-    return None
-
-
-def bundled_plugin_version() -> str:
-    for p in (server.RES_DIR / "plugin" / "manifest.json", server.APP_DIR.parent / "plugin" / "manifest.json"):
-        if p.exists():
-            return json.loads(p.read_text(encoding="utf-8")).get("version", "")
-    return ""
-
-
-def upia(*args: str) -> str:
-    p = subprocess.run([str(UPIA), *args], capture_output=True, text=True, creationflags=NO_WINDOW,
-                       timeout=180, encoding="utf-8", errors="replace")
-    return (p.stdout or "") + (p.stderr or "")
-
-
-def check_plugin(force: bool = False) -> None:
-    if not UPIA.exists():
-        S.plugin = "Premiere plugin: Adobe Creative Cloud nije pronađen"
-        return
-    out = upia("/list", "all")
-    installed = [ln for ln in out.splitlines() if PLUGIN_NAME in ln]
-    want = bundled_plugin_version()
-    up_to_date = installed and all(want and want in ln for ln in installed)
-    if up_to_date and not force:
-        S.plugin = f"Premiere plugin: instaliran ({want})"
-        return
-    ccx = bundled_ccx()
-    if not ccx:
-        S.plugin = "Premiere plugin: .ccx nije pronađen"
-        return
-    set_state(status="Instaliram Premiere plugin…")
-    res = upia("/install", str(ccx))
-    if "Successful" in res:
-        S.plugin = f"Premiere plugin: instaliran ({want}) - restartuj Premiere"
-        set_state(notify="Premiere plugin je instaliran. Restartuj Premiere i otvori Window → UXP Plugins → Transkrajber (SR).")
-    else:
-        S.plugin = "Premiere plugin: instalacija nije uspela (vidi log)"
-        log.warning("UPIA: %s", res)
-
-
-def dir_size(p: Path) -> int:
-    total = 0
-    for f in p.rglob("*"):
-        try:
-            if f.is_file():
-                total += f.stat().st_size
-        except OSError:
-            pass
-    return total
-
-
-def ensure_model() -> None:
-    name = server.CFG["model"]
-    if not server.model_is_downloaded(name):
-        expected = 1.6e9 if "turbo" in name else 3.1e9
-        base = dir_size(server.MODELS_DIR)
-        set_state("work", f"Preuzimam model {name} (samo prvi put)…",
-                  notify=f"Preuzimam model {name} (~{expected / 1e9:.1f} GB). Ovo se radi samo jednom.")
-        done = threading.Event()
-
-        def progress():
-            while not done.wait(2):
-                pct = min(99, int((dir_size(server.MODELS_DIR) - base) / expected * 100))
-                set_state(status=f"Preuzimam model {name}… {max(pct, 0)}%")
-        threading.Thread(target=progress, daemon=True).start()
-        try:
-            server.get_model(name)
-        finally:
-            done.set()
-    else:
-        set_state("work", f"Učitavam {name} na GPU…")
-        server.get_model(name)
-
-
-def ensure_cuda() -> None:
-    """CUDA biblioteke nisu u installeru (NVIDIA licenca) - prvi put ih skini sa PyPI-ja."""
-    import cuda_fetch
-    if server.nvidia_pip_present() or (server.RES_DIR / "cuda" / "cublas64_12.dll").exists():
-        return
-    if cuda_fetch.is_ready(server.CUDA_DIR):
-        server.add_cuda_dir()
-        return
-    set_state("work", "Preuzimam NVIDIA CUDA biblioteke (samo prvi put)…",
-              notify="Preuzimam NVIDIA CUDA biblioteke (~1.3 GB). Ovo se radi samo jednom.")
-    last = [0.0]
-
-    def prog(done: int, total: int) -> None:
-        if time.time() - last[0] > 1.5:
-            last[0] = time.time()
-            set_state(status=f"Preuzimam CUDA biblioteke… {int(done / max(total, 1) * 100)}% "
-                             f"({done / 1e9:.2f} / {total / 1e9:.2f} GB)")
-    try:
-        cuda_fetch.ensure(server.CUDA_DIR, prog)
-        server.add_cuda_dir()
-    except Exception as e:  # noqa: BLE001
-        log.exception("CUDA preuzimanje")
-        S.gpu = f"GPU: CUDA nije preuzeta ({e}) - radim na CPU (sporo). „Ponovo proveri sve“ pokušava opet."
-        server.CFG["device"], server.CFG["compute_type"] = "cpu", "int8"
-
-
-def start_http() -> None:
-    port = int(server.CFG["port"])
-    st = port_state(port)
-    if st == "ours":
-        raise RuntimeError(f"Na portu {port} već radi drugi Transkrajber server (zatvori ga).")
-    if st == "taken":
-        raise RuntimeError(f"Port {port} zauzima drugi program.")
-    cfg = uvicorn.Config(server.app, host=server.CFG["host"], port=port, log_level="warning", log_config=None)
-    S.srv = uvicorn.Server(cfg)
-    threading.Thread(target=S.srv.run, daemon=True, name="http").start()
-    for _ in range(50):
-        if port_state(port) == "ours":
+    def refresh_icon(self) -> None:
+        phase, text = self.state()
+        if (phase, text, i18n.LANG) == self._last:
             return
-        time.sleep(0.1)
-    raise RuntimeError("HTTP server se nije podigao.")
+        if phase != (self._last[0] if self._last else None):
+            log.info("%s: %s", phase, text)
+            self.icon.icon = make_icon(COLORS[phase])
+        self._last = (phase, text, i18n.LANG)
+        self.icon.title = f"{APP_NAME}\n{text}"[:127]
+        self.icon.update_menu()
 
+    def _menu(self) -> pystray.Menu:
+        M = pystray.MenuItem
+        return pystray.Menu(
+            M(lambda _: self.state()[1][:80], None, enabled=False),
+            pystray.Menu.SEPARATOR,
+            M(lambda _: T("m_open"), lambda i, it: self.want_show.set(), default=True),
+            M(lambda _: T("m_folder"), lambda i, it: self.open_folder()),
+            M(lambda _: T("m_autostart"), lambda i, it: set_autostart(not autostart_value()),
+              checked=lambda _: bool(autostart_value())),
+            pystray.Menu.SEPARATOR,
+            M(lambda _: T("m_quit"), lambda i, it: self.want_quit.set()),
+        )
 
-def run_checks() -> None:
-    if S.checking:
-        return
-    S.checking = True
-    try:
-        set_state("start", "Proveravam ffmpeg…")
-        check_ffmpeg()
-        set_state(status="Proveravam GPU…")
-        if check_gpu():
-            ensure_cuda()
-        if S.srv is None:
-            set_state(status="Pokrećem server…")
-            start_http()
-        set_state(status="Proveravam Premiere plugin…")
+    @staticmethod
+    def open_folder() -> None:
         try:
-            check_plugin()
+            os.startfile(str(server.out_dir()))  # noqa: S606
+        except (OSError, RuntimeError) as e:
+            log.warning("folder: %s", e)
+
+    # -- pokretanje --------------------------------------------------------
+    def startup(self) -> None:
+        self.error, self.starting = "", True
+        try:
+            p = subprocess.run([server.FFMPEG, "-hide_banner", "-version"], capture_output=True, creationflags=NO_WINDOW,
+                               timeout=30, stdin=subprocess.DEVNULL)
+            if p.returncode != 0:
+                raise RuntimeError(T("err_ffmpeg_dead"))
+            server.gpu_info(fresh=True)
+            if self.srv is None:
+                self.start_http()
+            run = autostart_value()
+            if server.FROZEN and sys.executable.lower() in run.lower() and "--tray" not in run:
+                set_autostart(True)                     # 1.1 je upisivao komandu bez --tray
         except Exception as e:  # noqa: BLE001
-            S.plugin = f"Premiere plugin: greška ({e})"
-        ensure_model()
-        set_state("ok", f"Spremno · {server._model_status}")
-    except Exception as e:  # noqa: BLE001
-        log.exception("Provera nije uspela")
-        set_state("err", f"Greška: {e}", notify=f"Greška: {e}")
-    finally:
-        S.checking = False
+            log.exception("pokretanje")
+            self.error = str(e)
+        self.starting = False
+        self.check_plugin()
 
+    @staticmethod
+    def port_state(port: int) -> str:
+        """'free' | 'ours' | 'taken'"""
+        with socket.socket() as s:
+            s.settimeout(0.5)
+            if s.connect_ex((server.HOST, port)) != 0:
+                return "free"
+        try:
+            with urllib.request.urlopen(f"http://{server.HOST}:{port}/health", timeout=8) as r:
+                return "ours" if "output_dir" in json.load(r) else "taken"
+        except Exception:  # noqa: BLE001
+            return "taken"
 
-def watcher() -> None:
-    """Prati poslove i menja boju ikonice dok transkribuje."""
-    while True:
-        time.sleep(1)
-        if S.phase in ("ok", "busy"):
-            busy = server.is_busy()
-            if busy:
-                job = next((j for j in server.JOBS.values() if j.get("status") not in ("done", "error")), {})
-                set_state("busy", f"Radim: {job.get('message', '…')}")
-            elif S.phase == "busy":
-                set_state("ok", f"Spremno · {server._model_status}")
+    def start_http(self) -> None:
+        port = int(server.CFG["port"])
+        st = self.port_state(port)
+        if st != "free":
+            raise RuntimeError(T("err_port_ours" if st == "ours" else "err_port_taken", port=port))
+        srv = uvicorn.Server(uvicorn.Config(server.app, host=server.HOST, port=port, log_level="warning", log_config=None))
+        t = threading.Thread(target=srv.run, daemon=True, name="http")
+        t.start()
+        for _ in range(100):
+            if srv.started:
+                self.srv = srv
+                return
+            if not t.is_alive():
+                break
+            time.sleep(0.1)
+        raise RuntimeError(T("err_http"))
 
-
-# ---------------------------------------------------------------------------
-# Autostart (HKCU, bez admin prava)
-# ---------------------------------------------------------------------------
-def autostart_cmd() -> str:
-    if server.FROZEN:
-        return f'"{sys.executable}"'
-    pyw = Path(sys.executable).with_name("pythonw.exe")
-    return f'"{pyw}" "{Path(__file__).resolve()}"'
-
-
-def autostart_enabled(_=None) -> bool:
-    import winreg
-    try:
-        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY) as k:
-            winreg.QueryValueEx(k, RUN_VALUE)
-            return True
-    except OSError:
-        return False
-
-
-def toggle_autostart(icon=None, item=None) -> None:
-    import winreg
-    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_SET_VALUE) as k:
-        if autostart_enabled():
-            winreg.DeleteValue(k, RUN_VALUE)
-        else:
-            winreg.SetValueEx(k, RUN_VALUE, 0, winreg.REG_SZ, autostart_cmd())
-    set_state()
-
-
-# ---------------------------------------------------------------------------
-# Meni
-# ---------------------------------------------------------------------------
-def set_model(name: str):
-    def _do(icon=None, item=None):
-        if server.CFG["model"] == name:
+    # -- Premiere panel ----------------------------------------------------
+    def check_plugin(self, force: bool = False) -> None:
+        if self.plugin_busy:
             return
-        server.save_config(model=name)
-        threading.Thread(target=run_checks, daemon=True).start()
-    return _do
+        self.plugin_busy = True
+        try:
+            self._check_plugin(force)
+        except Exception as e:  # noqa: BLE001
+            log.exception("plugin")
+            self.plugin = lambda e=e: T("err_prefix", e=e)
+        finally:
+            self.plugin_busy = False
 
+    def _check_plugin(self, force: bool) -> None:
+        def upia(*args: str) -> str:
+            p = subprocess.run([str(UPIA), *args], capture_output=True, text=True, creationflags=NO_WINDOW, timeout=180,
+                               encoding="utf-8", errors="replace", stdin=subprocess.DEVNULL)
+            return (p.stdout or "") + (p.stderr or "")
 
-def open_path(p) -> None:
-    os.startfile(str(p))  # noqa: S606
+        if not UPIA.exists():
+            self.plugin = lambda: T("pl_none")
+            return
+        self.plugin = lambda: T("pl_checking")
+        want = server.VERSION
+        installed = [ln for ln in upia("/list", "all").splitlines() if PLUGIN_NAME in ln]
+        if installed and not force and all(want and want in ln for ln in installed):
+            self.plugin = lambda: T("pl_ok", v=want)
+            return
+        ccx = next((p for p in (server.RES_DIR / "plugin" / "PremijerskiTranskrajber.ccx",
+                                server.APP_DIR.parent / "dist" / "PremijerskiTranskrajber.ccx") if p.exists()), None)
+        if not ccx:
+            self.plugin = lambda: T("pl_no_ccx")
+            return
+        self.plugin = lambda: T("pl_installing")
+        out = upia("/install", str(ccx))
+        if "Successful" in out:
+            self.plugin = lambda: T("pl_ok_restart", v=want)
+            self.notify(T("pl_notify"))
+        else:
+            self.plugin = lambda: T("pl_failed")
+            log.warning("UPIA: %s", out)
 
+    def notify(self, text: str) -> None:
+        try:
+            self.icon.notify(text, APP_NAME)
+        except Exception:  # noqa: BLE001
+            log.exception("notify")
 
-def quit_app(icon, item) -> None:
-    set_state(status="Gasim…")
-    if S.srv is not None:
-        S.srv.should_exit = True
-    icon.stop()
+    # -- preuzimanje -------------------------------------------------------
+    def download(self, ids: list, cuda: bool) -> None:
+        if self.dl["active"]:
+            return
+        self.cancel.clear()
+        self.dl = {"active": True, "result": "", "what": "", "done": 0, "total": 0, "speed": 0.0,
+                   "short": T("st_checking"), "ok": False}
+        threading.Thread(target=self._download, args=(list(ids), cuda), daemon=True).start()
 
+    def _download(self, ids: list, cuda: bool) -> None:
+        marks: list = []
 
-def build_menu() -> pystray.Menu:
-    M = pystray.MenuItem
-    return pystray.Menu(
-        M(lambda _: S.status[:90], None, enabled=False),
-        M(lambda _: S.gpu, None, enabled=False),
-        M(lambda _: S.plugin, None, enabled=False),
-        pystray.Menu.SEPARATOR,
-        M("Model", pystray.Menu(
-            M("large-v3 (najtačniji)", set_model("large-v3"),
-              checked=lambda _: server.CFG["model"] == "large-v3", radio=True),
-            M("large-v3-turbo (najbrži)", set_model("large-v3-turbo"),
-              checked=lambda _: server.CFG["model"] == "large-v3-turbo", radio=True),
-        )),
-        M("Otvori folder sa titlovima", lambda i, it: open_path(server.OUT_DIR)),
-        M("Otvori log", lambda i, it: open_path(server.LOG_DIR)),
-        M("Ponovo proveri sve", lambda i, it: threading.Thread(target=run_checks, daemon=True).start()),
-        M("Reinstaliraj Premiere plugin",
-          lambda i, it: threading.Thread(target=lambda: (check_plugin(force=True), set_state()), daemon=True).start()),
-        M("Pokreni sa Windowsom", toggle_autostart, checked=autostart_enabled),
-        pystray.Menu.SEPARATOR,
-        M("Izlaz", quit_app),
-    )
+        def prog(what: str, key: str):
+            marks.clear()
+
+            def f(done: int, total: int) -> None:
+                now = time.time()
+                if marks and now - marks[-1][0] < 0.25 and done < total:
+                    return
+                marks.append((now, done))
+                while len(marks) > 2 and now - marks[0][0] > 6:
+                    marks.pop(0)
+                dt = marks[-1][0] - marks[0][0]
+                self.dl.update(what=what, done=done, total=total, speed=(marks[-1][1] - marks[0][1]) / dt if dt > 0.5 else 0.0,
+                               short=T(key, model=what, pct=int(100 * done / max(total, 1))))
+            return f
+        ok, msg = False, ""
+        try:
+            if cuda and not server.cuda_ready():
+                cuda_fetch.ensure(server.CUDA_DIR, prog("NVIDIA CUDA", "st_dl_cuda"), self.cancel)
+                server.add_cuda_dir()
+                server.ENGINE.reset()                   # sledeće učitavanje ide na grafičku
+            for m in ids:
+                models.download(server.MODELS_DIR, m, prog(m, "st_dl_model"), self.cancel)
+            ok, msg = True, T("dl_ok")
+            server.save_config(setup_done=True)
+            self.notify(msg)
+        except (models.Cancelled, cuda_fetch.Cancelled):
+            msg = T("dl_cancelled")
+        except Exception as e:  # noqa: BLE001
+            log.exception("preuzimanje")
+            msg = T("dl_failed", e=e)
+        self.dl = {"active": False, "result": msg, "ok": ok}
+
+    # -- petlja ------------------------------------------------------------
+    def watch(self) -> None:
+        while not self.want_quit.is_set():
+            if _k32.WaitForSingleObject(_show_event, 700) == 0:
+                self.want_show.set()
+            try:
+                self.refresh_icon()
+                if not server.is_busy():
+                    server.ENGINE.unload_if_idle(float(server.CFG["unload_min"]))
+            except Exception:  # noqa: BLE001
+                log.exception("watch")
+
+    def quit(self) -> None:
+        self.cancel.set()
+        if self.srv is not None:
+            self.srv.should_exit = True
+        self.icon.stop()
 
 
 def main() -> None:
-    S.icon = pystray.Icon("PremijerskiTranskrajber", make_icon(COLORS["start"]), APP_NAME, build_menu())
-
-    def setup(icon):
-        icon.visible = True
-        threading.Thread(target=run_checks, daemon=True).start()
-        threading.Thread(target=watcher, daemon=True).start()
-
-    S.icon.run(setup=setup)
+    from window import Window
+    app = App()
+    app.icon.run_detached()
+    threading.Thread(target=app.startup, daemon=True).start()
+    threading.Thread(target=app.watch, daemon=True).start()
+    need_setup = not server.ENGINE.installed() or not server.CFG["setup_done"]
+    if app.missing_sr() and not server.CFG["sr_offered"]:
+        need_setup = True
+        server.save_config(sr_offered=True)
+    if need_setup or "--tray" not in sys.argv:
+        app.want_show.set()
+    Window(app).run()                                   # glavni thread; vraća se kad korisnik izabere Izlaz
+    app.quit()
+    time.sleep(0.3)
+    os._exit(0)                                         # ne čekaj niti u ctranslate2/ffmpeg
 
 
 if __name__ == "__main__":
