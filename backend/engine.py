@@ -6,7 +6,8 @@ Tok (izmeren na javnim srpskim snimcima, vidi README):
   2. jezik se određuje za svaki isečak posebno pa glasanjem za ceo snimak (hr/bs/sr = isti jezik),
   3. isečci se dekoduju nezavisno (jedan loš ne kvari ostale),
   4. sumnjivi isečci (rupe, ponavljanje, nisko poverenje) dekoduju se još jednom, pažljivije,
-  5. vremena reči se poravnavaju sa stvarnim početkom i krajem govora.
+  5. srpski, napredno: kad su preuzeta oba srpska i opšti model, sva tri glasaju za svaku reč (fusion.py),
+  6. vremena reči se poravnavaju sa stvarnim početkom i krajem govora.
 """
 from __future__ import annotations
 
@@ -22,17 +23,21 @@ from pathlib import Path
 from typing import Callable, Dict, List, Optional
 
 import captions
+import fusion
 import models
 from i18n import T
 
 SR = 16000
 NO_WINDOW = 0x08000000 if os.name == "nt" else 0
 CHUNK_S = 20.0
+BIG_VRAM = 20.0                                         # RTX 5090/4090/3090 i slične: napredni režim
 # Whisper ove jezike stalno meša; za nas je to isti govor i isti model
 SOUTH_SLAVIC = {"sr", "hr", "bs", "sh"}
 # redosled izbora modela kad je izabrano "auto"
-PREFER_SR = ("large-v3-sr", "large-v3", "large-v3-turbo", "small")
-PREFER_OTHER = ("large-v3", "large-v3-turbo", "large-v3-sr", "small")
+PREFER_SR = ("large-v3-sr2", "large-v3-sr", "large-v3", "large-v3-turbo", "small")
+PREFER_OTHER = ("large-v3", "large-v3-turbo", "large-v3-sr", "large-v3-sr2", "small")
+VOTERS = ("large-v3-sr2", "large-v3-sr", "large-v3")    # napredni režim; prvi je osnova
+SERBIAN = ("large-v3-sr2", "large-v3-sr")               # glavni, dodatni; ne umeju pouzdano da prepoznaju jezik
 
 
 class JobCancelled(Exception):
@@ -123,12 +128,14 @@ def condition(x):
 
 
 # ---------------------------------------------------------------------------
-# Učitan model (jedan u memoriji; posle mirovanja se oslobađa zbog Premiere-a)
+# Učitani modeli (koliko ih staje zavisi od VRAM-a; posle mirovanja se oslobađaju zbog Premiere-a)
 # ---------------------------------------------------------------------------
 class Engine:
     def __init__(self, models_dir: Path):
         self.dir = models_dir
         self.lock = threading.RLock()                   # drži ga posao dok koristi model
+        self.pool: Dict[str, tuple] = {}                # ime -> (model, batched, uređaj, tip), najstariji prvi
+        self.vram = 0.0                                 # GB; upisuje server
         self.model = None
         self.batched = None
         self.name: Optional[str] = None
@@ -154,25 +161,53 @@ class Engine:
                 return m
         raise RuntimeError(T("err_no_model"))
 
+    @property
+    def slots(self) -> int:
+        """Koliko velikih modela sme istovremeno u VRAM (~3.2 GB po modelu + rad + mesto za Premiere)."""
+        return 3 if self.vram >= BIG_VRAM else 2 if self.vram >= 14 else 1
+
+    def _drop_others(self) -> bool:
+        """Oslobodi modele koji se trenutno ne koriste."""
+        gone = [n for n in self.pool if n != self.name]
+        for n in gone:
+            del self.pool[n]
+        gc.collect()
+        return bool(gone)
+
+    def _use(self, name: str) -> None:
+        self.pool[name] = self.pool.pop(name)           # na kraj: poslednji korišćen
+        self.model, self.batched, self.device, self.compute = self.pool[name]
+        self.name = name
+
     # -- učitavanje --------------------------------------------------------
     def load(self, name: str, device: str):
         with self.lock:
             self.last_used = time.time()
-            if self.model is not None and self.name == name:
+            if name in self.pool:
+                self._use(name)
                 return
             path = models.local_path(self.dir, name)
             if not path:
                 raise RuntimeError(T("err_model_missing", model=name))
-            self.unload()                               # dva velika modela ne staju u 8 GB
+            self.model = self.batched = self.name = None
+            while self.pool and (device != "cuda" or len(self.pool) >= self.slots):
+                del self.pool[next(iter(self.pool))]
+            gc.collect()
             from faster_whisper import BatchedInferencePipeline, WhisperModel  # type: ignore
             self.loading, self.error = name, ""
-            tries = [("cuda", "float16"), ("cuda", "int8_float16")] if device == "cuda" else []
+            tries = [("cuda", t) for t in cuda_types()] if device == "cuda" else []
             errors = []
             try:
                 for dev, ct in (*tries, ("cpu", "int8")):
                     try:
                         kw = {"cpu_threads": max(4, (os.cpu_count() or 8) // 2)} if dev == "cpu" else {}
-                        m = WhisperModel(str(path), device=dev, compute_type=ct, **kw)
+                        try:
+                            m = WhisperModel(str(path), device=dev, compute_type=ct, **kw)
+                        except RuntimeError as e:
+                            if "out of memory" not in str(e).lower() or not self.pool:
+                                raise
+                            self._drop_others()
+                            m = WhisperModel(str(path), device=dev, compute_type=ct, **kw)
                         break
                     except Exception as e:  # noqa: BLE001
                         print(f"[model] {name} {dev}/{ct}: {e}")
@@ -180,8 +215,8 @@ class Engine:
                         gc.collect()
                 else:
                     raise RuntimeError(errors[0])
-                self.model, self.batched = m, BatchedInferencePipeline(model=m)
-                self.name, self.device, self.compute = name, dev, ct
+                self.pool[name] = (m, BatchedInferencePipeline(model=m), dev, ct)
+                self._use(name)
                 if device == "cuda" and dev == "cpu":
                     self.error = T("warn_cpu_fallback", err=errors[0][:200])
                 print(f"[model] {name} {dev}/{ct}")
@@ -193,6 +228,7 @@ class Engine:
 
     def unload(self) -> None:
         with self.lock:
+            self.pool.clear()
             self.model = self.batched = None
             self.name = None
             gc.collect()
@@ -286,7 +322,11 @@ class Engine:
                     on_seg(s.end)
                 return out
             except RuntimeError as e:
-                if "out of memory" not in str(e).lower() or b == 1:
+                if "out of memory" not in str(e).lower():
+                    raise
+                if self._drop_others():
+                    continue
+                if b == 1:
                     raise
                 b = max(1, b // 2)                      # Premiere je zauzeo VRAM - manji zalogaji
                 print(f"[gpu] nema memorije, batch -> {b}")
@@ -318,7 +358,7 @@ class Engine:
             dur = len(x) / SR
             chunks = split_speech(x, vad)
             res = dict(words=[], segments=[], language=language if language != "auto" else "", confidence=1.0,
-                       languages=[], model="", redone=0)
+                       languages=[], model="", redone=0, fused=0)
             if not chunks:
                 return res
             # hrvatski izabran rukom ide na opšti model: 9.9% pogrešnih reči, srpski model 18% (FLEURS hr)
@@ -329,11 +369,11 @@ class Engine:
                 have = self.installed()
                 if wanted not in ("", "auto"):
                     lid = self.choose(wanted, None)
-                elif self.name and self.name != "large-v3-sr":
+                elif self.name and self.name not in SERBIAN:
                     lid = self.name
                 else:
-                    lid = next((m for m in (*PREFER_OTHER, *have) if m in have and m != "large-v3-sr"), "large-v3-sr")
-                if lid == "large-v3-sr":
+                    lid = next((m for m in (*PREFER_OTHER, *have) if m in have and m not in SERBIAN), "large-v3-sr")
+                if lid in SERBIAN:
                     lang = "sr"
                 else:
                     report(0.02, T("job_loading", model=lid))
@@ -347,6 +387,8 @@ class Engine:
             res["languages"] = order
             total = sum(c["end"] - c["start"] for c in chunks)
             finished, used, out = 0.0, [], []
+            batch = 16 if quality != "max" or self.vram >= BIG_VRAM else 8
+            vote = quality == "max" and wanted in ("", "auto") and all(m in self.installed() for m in VOTERS)
             for k in order:
                 mine = [c for c in chunks if c["lang"] == k]
                 name = self.choose(wanted, k)
@@ -359,7 +401,7 @@ class Engine:
                 def on_seg(t, base=finished, mine=mine):
                     d = sum(min(c["end"], t) - c["start"] for c in mine if c["start"] < t)
                     report(0.08 + 0.82 * (base + d) / total, T("job_running", t=_mmss(t), total=_mmss(dur)))
-                segs = self._decode(x, mine, k, 5, 8 if quality == "max" else 16, prompt, on_seg, check)
+                segs = self._decode(x, mine, k, 5, batch, prompt, on_seg, check)
                 if quality == "max":
                     runs = captions.speech_runs(x)
                     for c in suspicious(segs, mine, runs):
@@ -370,6 +412,16 @@ class Engine:
                         if _score(new, c, runs) > _score(old, c, runs) + 0.02:
                             segs = [s for s in segs if not _inside(s, c)] + new
                             res["redone"] += 1
+                if vote and name == VOTERS[0]:
+                    heard = []
+                    for i, m in enumerate(VOTERS[1:], 2):
+                        report(0.08 + 0.82 * (finished + span) / total, T("job_vote", i=i, n=len(VOTERS)))
+                        self.load(m, device)
+                        if m not in used:
+                            used.append(m)
+                        heard.append([s for s in self._decode(x, mine, k, 5, batch, prompt, lambda t: None, check)
+                                      if not is_hallucination(s)])
+                    res["fused"] = merge_votes(segs, heard, mine)
                 for s in segs:
                     s["lang"] = k
                     for w in s["words"]:
@@ -385,6 +437,35 @@ class Engine:
                        segments=[{"start": s["start"], "end": s["end"], "text": s["text"], "lang": s["lang"]} for s in out])
             self.last_used = time.time()
             return res
+
+
+def cuda_types() -> List[str]:
+    """float16, pa štedljiviji INT8 ako ga kartica podržava (CTranslate2 ga na RTX 50 isključuje)."""
+    try:
+        import ctranslate2  # type: ignore
+        ok = ctranslate2.get_supported_compute_types("cuda")
+    except Exception:  # noqa: BLE001
+        return ["float16"]
+    return ["float16"] + [t for t in ("int8_float16",) if t in ok]
+
+
+def merge_votes(segs: List[dict], others: List[List[dict]], clips: List[dict]) -> int:
+    """Ubacuje glasove ostalih modela u segmente prvog (menja ih na mestu). Vraća broj promenjenih reči."""
+    n = 0
+    for c in clips:
+        mine = [s for s in segs if _inside(s, c)]
+        theirs = [[w for s in o if _inside(s, c) for w in s["words"]] for o in others]
+        if not mine or not all(theirs):
+            continue
+        flat = [{**w, "seg": i} for i, s in enumerate(mine) for w in s["words"]]
+        done, k = fusion.fuse(flat, theirs)
+        if not k:
+            continue
+        n += k
+        for i, s in enumerate(mine):
+            s["words"] = [{q: v for q, v in w.items() if q != "seg"} for w in done if w["seg"] == i]
+            s["text"] = "".join(w["word"] for w in s["words"]).strip()
+    return n
 
 
 def _seg(s) -> dict:

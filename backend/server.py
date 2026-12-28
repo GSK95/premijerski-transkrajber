@@ -106,14 +106,14 @@ from pydantic import BaseModel, Field  # noqa: E402
 
 import i18n  # noqa: E402
 from captions import PRESETS, build_captions, to_srt, transliterate  # noqa: E402
-from engine import Engine, JobCancelled, build_mix  # noqa: E402
+from engine import BIG_VRAM, VOTERS, Engine, JobCancelled, build_mix  # noqa: E402,F401
 from i18n import T  # noqa: E402
 
 CONFIG_PATH = DATA_DIR / "config.json"
 DEFAULT_CONFIG = {
     "port": 18765,
     "ui_lang": "",                # "sr" | "en"; prazno = po jeziku Windowsa
-    "sr_offered": False,          # prozor se zbog novog srpskog modela sam otvara samo jednom
+    "offered": "",                # za koji se preporučeni model prozor već jednom sam otvorio
     "setup_done": False,          # prvo pokretanje: korisnik bira modele u prozoru
     "model": "auto",              # "auto" = najbolji preuzeti model za prepoznat jezik
     "device": "auto",             # "auto" | "cpu"
@@ -221,6 +221,14 @@ def gpu_info(fresh: bool = False) -> dict:
         print(f"[gpu] {e}")
     _gpu_cache = (time.time(), info)
     return info
+
+
+def suggested_models() -> list:
+    """Šta treba ovom računaru; kartice sa 20+ GB (RTX 5090...) dobijaju i dodatni srpski model za glasanje."""
+    g = gpu_info()
+    if not g:
+        return ["small"]
+    return ["large-v3-sr2", "large-v3"] + (["large-v3-sr"] if g["vram"] >= BIG_VRAM else [])
 
 
 def cuda_ready() -> bool:
@@ -344,6 +352,7 @@ def run_job(job_id: str, req: TranscribeRequest) -> None:
             while not ENGINE.lock.acquire(timeout=0.5):
                 check()
         try:
+            ENGINE.vram = float(gpu_info().get("vram", 0))
             prompt = ", ".join(x for x in (CFG["words"].strip(), opt.prompt.strip()) if x)
             r = ENGINE.transcribe(mix, wanted=opt.model or CFG["model"], language=opt.language, device=device(),
                                   quality=CFG["quality"], vad=opt.vad, prompt=prompt, check=check,

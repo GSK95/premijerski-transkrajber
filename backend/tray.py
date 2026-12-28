@@ -157,10 +157,12 @@ class App:
 
     # -- stanje ------------------------------------------------------------
     @staticmethod
-    def missing_sr() -> bool:
-        """Nadogradnja sa 1.1: postoji opšti model, a novi srpski još nije preuzet."""
-        return (server.CFG["ui_lang"] == "sr" and server.CFG["model"] == "auto"
-                and "large-v3-sr" not in server.ENGINE.installed() and bool(server.gpu_info()))
+    def missing_sr() -> str:
+        """Srpski model koji ovom računaru nedostaje (posle nadogradnje ili nove grafičke), ili ""."""
+        if "sr" not in (server.CFG["ui_lang"], i18n.system_lang()) or server.CFG["model"] != "auto" or not server.gpu_info():
+            return ""
+        have = server.ENGINE.installed()
+        return next((m for m in ("large-v3-sr2", "large-v3-sr") if m in server.suggested_models() and m not in have), "")
 
     def state(self) -> tuple:
         """(boja, tekst)"""
@@ -177,8 +179,9 @@ class App:
         e = server.ENGINE
         if e.name:
             return "ok", T("st_ready_on", model=e.name, device="GPU" if e.device == "cuda" else "CPU")
-        if self.missing_sr():
-            return "ok", T("st_no_sr")
+        miss = self.missing_sr()
+        if miss:
+            return "ok", T("st_no_sr2" if miss == "large-v3-sr" else "st_no_sr")
         return "ok", T("st_idle")
 
     def gpu_text(self) -> str:
@@ -188,7 +191,10 @@ class App:
         if not g:
             return T("gpu_none")
         name = g["name"] + (f" · {g['vram']:.0f} GB" if g.get("vram") else "")
-        return name if server.cuda_ready() else T("gpu_cuda_missing", name=name)
+        if not server.cuda_ready():
+            return T("gpu_cuda_missing", name=name)
+        pro = g.get("vram", 0) >= server.BIG_VRAM and set(server.VOTERS) <= set(server.ENGINE.installed())
+        return T("gpu_pro", name=name) if pro and server.CFG["quality"] == "max" else name
 
     def refresh_icon(self) -> None:
         phase, text = self.state()
@@ -376,6 +382,7 @@ class App:
                 log.exception("watch")
 
     def quit(self) -> None:
+        log.info("quit: korisnik je izabrao Izlaz")
         self.cancel.set()
         if self.srv is not None:
             self.srv.should_exit = True
@@ -388,10 +395,11 @@ def main() -> None:
     app.icon.run_detached()
     threading.Thread(target=app.startup, daemon=True).start()
     threading.Thread(target=app.watch, daemon=True).start()
-    need_setup = not server.ENGINE.installed() or not server.CFG["setup_done"]
-    if app.missing_sr() and not server.CFG["sr_offered"]:
+    need_setup = not server.ENGINE.installed()
+    miss = app.missing_sr()
+    if miss and server.CFG["offered"] != miss:
         need_setup = True
-        server.save_config(sr_offered=True)
+        server.save_config(offered=miss)
     if need_setup or "--tray" not in sys.argv:
         app.want_show.set()
     Window(app).run()                                   # glavni thread; vraća se kad korisnik izabere Izlaz

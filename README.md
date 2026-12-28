@@ -12,7 +12,8 @@ Panel za **Adobe Premiere Pro 25.6+ / 26.x / 27.x** koji od govora na timeline-u
 
 | Preuzimanje | Veličina | Čemu služi |
 |---|---|---|
-| Srpski (`large-v3-sr`) | 3.1 GB | najtačniji za srpski |
+| Srpski (`large-v3-sr2`) | 3.1 GB | najtačniji pojedinačni model za srpski |
+| Srpski 2 (`large-v3-sr`) | 3.1 GB | samo za napredni režim |
 | Engleski i ostali (`large-v3`) | 3.1 GB | najtačniji za engleski i hrvatski, potreban i za prepoznavanje jezika |
 | Brzi (`large-v3-turbo`) | 1.6 GB | oko 2x brži, za srpski osetno slabiji |
 | Mali (`small`) | 0.5 GB | za računare bez NVIDIA grafičke |
@@ -37,15 +38,22 @@ Podaci su u `%LOCALAPPDATA%\PremijerskiTranskrajber`, a titlovi u `Dokumenti\Pre
 
 ## Tačnost
 
-Procenat pogrešnih reči (WER, manje je bolje) na javnim snimcima, RTX 4060 Laptop, sečenje na isečke do 20 s:
+Procenat pogrešnih reči (WER, manje je bolje) na 62 minuta srpskog govora koji nijedan srpski model nije video u treningu:
 
-| Model | Srpski intervjui | Srpski, čitano | Engleski, čitano | Hrvatski, čitano |
-|---|---|---|---|---|
-| `large-v3-sr` | **13.2** | **6.5** * | 9.3 | 18.0 |
-| `large-v3` | 21.5 | 14.0 | **3.8** | **9.9** |
-| `large-v3-turbo` | 22.2 | 13.6 | 4.3 | nije mereno |
+| | Podkasti i YouTube | Skupština Srbije | Ukupno |
+|---|---|---|---|
+| **Napredni režim** (sva tri glasaju) | **11.3** | **7.9** | **9.2** |
+| Srpski (`large-v3-sr2`) | 13.6 | 8.1 | 10.2 |
+| Opšti (`large-v3`) | 11.2 | 11.4 | 11.3 |
+| Srpski 2 (`large-v3-sr`, glavni u 1.2.0) | 16.7 | 9.5 | 12.4 |
 
-Intervjui su 18 minuta iz test dela skupa [JuzneVesti-SR](http://hdl.handle.net/11356/1679), a čitani govor je 5-15 minuta iz [FLEURS](https://huggingface.co/datasets/google/fleurs). Uzorak je mali, pa razlike od 1-2 poena ne znače mnogo. \* Srpski model je treniran i na FLEURS-u, pa mu je taj rezultat ulepšan; merodavni su intervjui. Za `large-v3-sr` na intervjuima je prag za govor 0.2, kao u programu, a za ostale 0.35.
+Snimci: [balkan-broadcast-speech](https://huggingface.co/datasets/stevyhacker/balkan-broadcast-speech) (110 isečaka) i [ParlaSpeech-RS](https://huggingface.co/datasets/classla/ParlaSpeech-RS) (158 isečaka). Reference za podkaste su napravljene slaganjem drugih modela, a kod četvrtine je jedan od njih bio baš `large-v3`, pa mu je tu rezultat ulepšan. Na čitanom govoru iz [FLEURS](https://huggingface.co/datasets/google/fleurs) `large-v3` ima 3.8% na engleskom i 9.9% na hrvatskom.
+
+*Ispravka: uz verziju 1.2.0 je pisalo da srpski model ima 13.2% na intervjuima „Južnih vesti“. Taj model je dotreniran i na tom skupu, pa broj nije bio pošten.*
+
+### Napredni režim (RTX 5090 i druge kartice sa 20+ GB)
+
+Program sam prepozna karticu i predloži i model *Srpski 2*. Kad su preuzeta sva tri velika modela, stoje zajedno u memoriji i glasaju za svaku reč ([ROVER](https://www.nist.gov/node/643126)), a paketi su veći. Sa manje memorije radi isto, ali se modeli smenjuju, pa traje oko 3x duže; uključuje se preuzimanjem modela *Srpski 2*, a isključuje podešavanjem **Kvalitet: Brži**.
 
 Kako radi: Silero VAD nalazi govor i seče ga na pauzama, jezik se određuje za svaki isečak i glasanjem za ceo snimak, isečci se dekoduju nezavisno, a sumnjivi (rupe, ponavljanje, nisko poverenje) još jednom pažljivije.
 
@@ -116,4 +124,4 @@ Konkretno:
 
 ## Licenca
 
-[MIT](LICENSE). Delovi drugih projekata zadržavaju svoje licence: faster-whisper i ctranslate2 (MIT), srpski model [Sagicc/faster-whisper-large-v3-sr](https://huggingface.co/Sagicc/faster-whisper-large-v3-sr) (MIT, dotreniran Whisper large-v3), ffmpeg (LGPL/GPL), Python (PSF). NVIDIA CUDA biblioteke nisu deo ovog projekta; skidaju se sa PyPI-ja pod NVIDIA licencom.
+[MIT](LICENSE). Delovi drugih projekata zadržavaju svoje licence: faster-whisper i ctranslate2 (MIT), srpski modeli [Sagicc/faster-whisper-large-sr-v2](https://huggingface.co/Sagicc/faster-whisper-large-sr-v2) i [Sagicc/faster-whisper-large-v3-sr](https://huggingface.co/Sagicc/faster-whisper-large-v3-sr) (MIT, dotreniran Whisper large-v3), ffmpeg (LGPL/GPL), Python (PSF). NVIDIA CUDA biblioteke nisu deo ovog projekta; skidaju se sa PyPI-ja pod NVIDIA licencom.

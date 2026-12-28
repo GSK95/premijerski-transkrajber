@@ -105,7 +105,7 @@ def pyinstaller(ico: Path, ccx: Path) -> Path:
         "--collect-binaries", "onnxruntime",
         "--hidden-import", "pystray._win32",
         "--hidden-import", "server", "--hidden-import", "captions", "--hidden-import", "icon",
-        "--hidden-import", "cuda_fetch", "--hidden-import", "engine", "--hidden-import", "models",
+        "--hidden-import", "cuda_fetch", "--hidden-import", "engine", "--hidden-import", "fusion", "--hidden-import", "models",
         "--hidden-import", "window", "--hidden-import", "autostart", "--hidden-import", "i18n",
         "--exclude-module", "nvidia", "--exclude-module", "torch", "--exclude-module", "hf_xet", "--exclude-module", "PIL._avif",
         "--exclude-module", "matplotlib", "--exclude-module", "demucs", "--exclude-module", "imageio_ffmpeg",

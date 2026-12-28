@@ -176,9 +176,9 @@ class Window:
         if not self.preselected and not self.app.starting:
             self.preselected = True
             if not have:
-                self.picked = {m: True for m in (("large-v3-sr", "large-v3") if gpu else ("small",))}
+                self.picked = {m: True for m in server.suggested_models()}
             elif self.app.missing_sr():
-                self.picked = {"large-v3-sr": True}
+                self.picked = {m: True for m in server.suggested_models() if m not in have and m != "large-v3"}
             if gpu and not cuda_ok:
                 self.picked["cuda"] = True
         ttk.Label(self.body, text=T("tab_engine") if have else T("hello"), style="H.TLabel").pack(anchor="w")

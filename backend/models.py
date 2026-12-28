@@ -31,6 +31,9 @@ _CFG_V3 = {"config.json": (2394, "75336feae814999bae6ccccdecf177639ffc6f9d"),
            "vocabulary.json": (1068114, "0adcd01e7c237205d593b707e66dd5d7bc785d2d")}
 
 CATALOG: Dict[str, dict] = {
+    "large-v3-sr2": dict(
+        repo="Sagicc/faster-whisper-large-sr-v2", rev="1e1bab6dd089811da64469f30751e5f0d50786e9",
+        files={**_CFG_V3, "model.bin": (3087284237, "09b6d18f5f706090d36fa9c794d979e63057e43a6c1c6246b54acb893b3fbeaf")}),
     "large-v3-sr": dict(
         repo="Sagicc/faster-whisper-large-v3-sr", rev="348712e2a4faa1dd6ab52b357801565522ef18b5",
         files={**_CFG_V3, "model.bin": (3087284237, "fb5140432b0fccd3906df3d834b3a5e90f26beb5680525cc304af1b6a403395c")}),
